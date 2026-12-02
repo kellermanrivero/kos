@@ -9,9 +9,9 @@
 
 use core::fmt;
 
-/// Base MMIO del PL011 en la máquina virt. En el Stage 2 la confirmaremos
-/// leyéndola del Device Tree en vez de confiar en esta constante.
-const UART0_BASE: usize = 0x0900_0000;
+/// Base MMIO del PL011 en la máquina virt (su física es 0x0900_0000; el
+/// kernel la ve a través del mapa lineal de la mitad alta).
+const UART0_BASE: usize = kernel::mm::pa_to_va(0x0900_0000) as usize;
 
 const DR: usize = 0x000; // Data Register
 const FR: usize = 0x018; // Flag Register

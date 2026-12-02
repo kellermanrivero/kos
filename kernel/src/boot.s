@@ -60,10 +60,19 @@ _start:
     msr     elr_el2, x2
     eret
 
+// A partir del Stage 4 el kernel vive en la mitad alta: está ENLAZADO en
+// 0xffff_0000_4008_0000 pero CARGADO en el físico 0x4008_0000. Hasta que el
+// MMU arranque, toda dirección absoluta (ldr =sym) trae los 16 bits altos de
+// más: se los quitamos con una máscara. PA = VA & 0x0000_ffff_ffff_ffff.
+.macro phys_addr reg, sym
+    ldr     \reg, =\sym
+    and     \reg, \reg, #0x0000ffffffffffff
+.endm
+
 .Lel1:
-    // --- Limpiar .bss (el ELF no la trae; Rust asume que es cero) --------
-    ldr     x1, =__bss_start
-    ldr     x2, =__bss_end
+    // --- Limpiar .bss (incluye las tablas de páginas de arranque) --------
+    phys_addr x1, __bss_start
+    phys_addr x2, __bss_end
 .Lbss_loop:
     cmp     x1, x2
     b.hs    .Lbss_done
@@ -71,10 +80,62 @@ _start:
     b       .Lbss_loop
 .Lbss_done:
 
-    // --- Pila y salto a Rust ---------------------------------------------
+    // --- Tablas de páginas de arranque -----------------------------------
+    // Mapa idéntico (TTBR0) y mitad alta (TTBR1), ambos con los mismos
+    // bloques de 1 GB a través de UNA L1 compartida:
+    //   L1[0] = PA 0x0000_0000, Device  (toda la zona MMIO de la virt)
+    //   L1[1] = PA 0x4000_0000, Normal  (la RAM)
+    phys_addr x1, __boot_pt_l1
+
+    ldr     x2, =0x0060000000000401 // Device-nGnRnE: AttrIdx=0, AF, UXN+PXN
+    str     x2, [x1, #0]
+
+    ldr     x2, =0x0040000000000705 // Normal WB: AttrIdx=1, AF, SH=inner, UXN
+    mov     x3, #0x40000000
+    orr     x2, x2, x3
+    str     x2, [x1, #8]
+
+    // L0 de cada mitad: una única entrada que apunta a la L1 compartida.
+    orr     x2, x1, #3              // tipo: tabla
+    phys_addr x3, __boot_pt_l0_lo
+    str     x2, [x3]
+    phys_addr x4, __boot_pt_l0_hi
+    str     x2, [x4]
+
+    // --- Programar el MMU -------------------------------------------------
+    msr     ttbr0_el1, x3
+    msr     ttbr1_el1, x4
+
+    ldr     x2, =0xff00             // MAIR: attr0 = Device-nGnRnE, attr1 = Normal WB
+    msr     mair_el1, x2
+
+    // TCR: VA de 48 bits en ambas mitades (T0SZ=T1SZ=16), gránulo de 4K,
+    // walks cacheables write-back, shareable, PA de 40 bits.
+    ldr     x2, =0x2B5103510
+    msr     tcr_el1, x2
+
+    dsb     sy
+    tlbi    vmalle1
+    dsb     sy
+    isb
+
+    mrs     x2, sctlr_el1
+    orr     x2, x2, #1              // M: MMU on
+    orr     x2, x2, #(1 << 2)       // C: cache de datos
+    orr     x2, x2, #(1 << 12)      // I: cache de instrucciones
+    msr     sctlr_el1, x2
+    isb
+
+    // Seguimos ejecutando en direcciones físicas (válidas gracias al mapa
+    // idéntico). Saltar a la mitad alta con una dirección absoluta:
+    ldr     x2, =.Lhigh
+    br      x2
+
+.Lhigh:
+    // --- Pila (ya en VA alta) y salto a Rust ------------------------------
     ldr     x1, =__stack_top
     mov     sp, x1
-    bl      kmain                   // kmain(x0 = DTB) — no retorna
+    bl      kmain                   // kmain(x0 = DTB físico) — no retorna
 
 .Lhang:
     wfe

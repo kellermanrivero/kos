@@ -6,3 +6,4 @@
 
 pub mod fdt;
 pub mod hw;
+pub mod mm;

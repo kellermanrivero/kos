@@ -6,3 +6,4 @@
 - [El arranque](cap01-el-arranque.md)
 - [El árbol de dispositivos](cap02-el-arbol-de-dispositivos.md)
 - [Excepciones e interrupciones](cap03-excepciones-e-interrupciones.md)
+- [Memoria virtual](cap04-memoria-virtual.md)
