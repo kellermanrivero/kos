@@ -55,6 +55,8 @@ pub struct Agent {
     pub privileged: bool,
     /// Fin actual del heap POSIX (brk); 0 si no aplica.
     pub brk: u64,
+    /// Cursor de la región mmap (asignaciones anónimas de musl).
+    pub mmap_next: u64,
     /// Estado FP/SIMD de EL0 (q0-q31 + fpsr/fpcr): el kernel es softfloat,
     /// así que solo se salva/restaura al cambiar de agente.
     pub fp: Box<FpState>,
@@ -110,6 +112,7 @@ pub fn init_idle() {
         notif: 0,
         privileged: true,
         brk: 0,
+        mmap_next: 0,
         fp: FpState::zeroed(),
         kstack_pa: 0,
     }));
@@ -123,7 +126,7 @@ pub fn spawn(aspace: AddrSpace, entry: u64, user_sp: u64, x0: u64, x8: u64) -> A
         .iter()
         .position(|a| a.is_none())
         .expect("tabla de agentes llena");
-    spawn_at(slot, aspace, entry, user_sp, x0, x8, false)
+    spawn_at(slot, aspace, entry, user_sp, x0, 0, x8, false)
 }
 
 /// Como spawn, pero en un slot concreto (las identidades bien conocidas
@@ -134,6 +137,7 @@ pub fn spawn_at(
     entry: u64,
     user_sp: u64,
     x0: u64,
+    x1: u64,
     x8: u64,
     privileged: bool,
 ) -> AgentId {
@@ -154,6 +158,7 @@ pub fn spawn_at(
             spsr: 0, // EL0t, interrupciones abiertas
         });
         (*frame).x[0] = x0;
+        (*frame).x[1] = x1;
         (*frame).x[8] = x8;
     }
 
@@ -170,6 +175,7 @@ pub fn spawn_at(
         notif: 0,
         privileged,
         brk: 0,
+        mmap_next: 0x10_0000_0000,
         fp: FpState::zeroed(),
         kstack_pa,
     }));

@@ -7,3 +7,4 @@ authors.workspace = true
 
 [dependencies]
 kos-abi = { path = "../kos-abi" }
+kos-fmt = { path = "../kos-fmt" }

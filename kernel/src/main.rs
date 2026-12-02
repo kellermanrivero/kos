@@ -131,10 +131,10 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
     task::init_idle();
     match bootimg::initrd_slice(hw.initrd) {
         Some(initrd) => {
-            bootimg::load_boot_agents(initrd, hw.uart_base);
-            match bootimg::spawn_posix(initrd, "bin/hello", &["/bin/hello"]) {
-                Some(id) => println!("[kernel] /bin/hello cargado como agente {}", id),
-                None => println!("[kernel] (sin bin/hello en el initramfs)"),
+            bootimg::load_boot_agents(initrd, hw.uart_base, hw.initrd.unwrap().0);
+            match bootimg::spawn_posix(initrd, "bin/fcat", &["/bin/fcat"]) {
+                Some(id) => println!("[kernel] /bin/fcat cargado como agente {}", id),
+                None => println!("[kernel] (sin bin/fcat en el initramfs)"),
             }
         }
         None => {

@@ -21,7 +21,11 @@ const MANIFEST: &[(&str, usize)] = &[
     ("boot/pea", kos_abi::agents::PEA as usize),
     ("boot/vfs", kos_abi::agents::VFS as usize),
     ("boot/tty", kos_abi::agents::TTY as usize),
+    ("boot/ramfs", kos_abi::agents::RAMFS as usize),
 ];
+
+/// Dónde ve el agente ramfs el initramfs dentro de su dominio.
+const RAMFS_WIN: u64 = 0x1000_0000;
 
 /// Construye un AddrSpace con los segmentos de un ELF + una pila.
 /// Devuelve (aspace, entry, fin_de_imagen) o None si el ELF está mal.
@@ -73,16 +77,33 @@ fn build_image(elf_bytes: &[u8]) -> Option<(AddrSpace, u64, u64)> {
 }
 
 /// Carga y arranca los agentes del sistema del manifiesto.
-/// `extra_x0` se entrega al tty (la física de la UART, del DTB).
-pub fn load_boot_agents(initrd: &[u8], uart_pa: u64) {
+/// Al tty le llega la física de la UART en x0; al ramfs, su ventana al
+/// initramfs en (x0, x1).
+pub fn load_boot_agents(initrd: &[u8], uart_pa: u64, initrd_pa: u64) {
     for &(path, slot) in MANIFEST {
         let Some(entry) = cpio::find(initrd, path) else {
             panic!("boot image sin {path}");
         };
-        let (asp, entry_va, _) =
+        let (mut asp, entry_va, _) =
             build_image(entry.data).unwrap_or_else(|| panic!("{path}: ELF inválido"));
-        let x0 = if slot == kos_abi::agents::TTY as usize { uart_pa } else { 0 };
-        task::spawn_at(slot, asp, entry_va, STACK_TOP, x0, 0, true);
+
+        let (mut x0, mut x1) = (0u64, 0u64);
+        if slot == kos_abi::agents::TTY as usize {
+            x0 = uart_pa;
+        }
+        if slot == kos_abi::agents::RAMFS as usize {
+            // Mapear el cpio (solo lectura) en su dominio, sin copiarlo.
+            let base = initrd_pa & !(PAGE_SIZE - 1);
+            let end = (initrd_pa + initrd.len() as u64 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            let mut off = 0;
+            while base + off < end {
+                asp.map(RAMFS_WIN + off, base + off, Perms::UserRo);
+                off += PAGE_SIZE;
+            }
+            x0 = RAMFS_WIN + (initrd_pa - base);
+            x1 = initrd.len() as u64;
+        }
+        task::spawn_at(slot, asp, entry_va, STACK_TOP, x0, x1, 0, true);
         println!("[kernel] agente {} cargado de {} ({} bytes)", slot, path, entry.data.len());
     }
 }

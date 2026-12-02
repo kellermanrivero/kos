@@ -76,11 +76,45 @@ pub mod agents {
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
+///
+/// Convención: los datos en bruto viajan inline, hasta 32 bytes por
+/// mensaje (data[1]=len, data[2..6]=bytes). Para un read() grande el
+/// puente simplemente itera: menos eficiente que una copia entre
+/// dominios, imposible de hacer mal. (El capítulo 10 revisita esto.)
 pub mod tag {
     /// Escribir en un fd. data[0]=fd, data[1]=len (≤32), data[2..6]=bytes.
     pub const WRITE: u32 = 0x10;
     /// Respuesta a WRITE. data[0]=resultado (i64: bytes o -errno).
     pub const WRITE_R: u32 = 0x11;
+    /// Abrir: data[0]=flags, bytes = ruta (≤32). → OPEN_R.
+    pub const OPEN: u32 = 0x12;
+    /// data[0] = fd (≥0) o -errno.
+    pub const OPEN_R: u32 = 0x13;
+    /// Leer: data[0]=fd. → READ_R con bytes inline (len 0 = EOF).
+    pub const READ: u32 = 0x14;
+    pub const READ_R: u32 = 0x15;
+    /// Cerrar: data[0]=fd.
+    pub const CLOSE: u32 = 0x16;
+    pub const CLOSE_R: u32 = 0x17;
+    /// Entrada n de un directorio: data[0]=fd, data[1]=índice. → bytes =
+    /// nombre; data[0]=tipo (4=dir, 8=archivo); len 0 = no hay más.
+    pub const READDIR: u32 = 0x18;
+    pub const READDIR_R: u32 = 0x19;
+    /// Metadatos: data[0]=fd. → data[0]=tamaño, data[1]=modo.
+    pub const STAT: u32 = 0x1a;
+    pub const STAT_R: u32 = 0x1b;
+
+    // --- VFS ⇄ sistemas de archivos (ramfs, ext2) -------------------------
+    /// Resolver ruta (bytes inline) → data[0]=id de nodo o -errno,
+    /// data[1]=tamaño, data[2]=1 si es directorio.
+    pub const LOOKUP: u32 = 0x20;
+    pub const LOOKUP_R: u32 = 0x21;
+    /// Leer del nodo: data[0]=id, data[1]=offset, data[2]=máx (≤32).
+    pub const FREAD: u32 = 0x22;
+    pub const FREAD_R: u32 = 0x23;
+    /// Entrada n del directorio id: data[0]=id, data[1]=n.
+    pub const FREADDIR: u32 = 0x24;
+    pub const FREADDIR_R: u32 = 0x25;
 }
 
 impl Message {

@@ -3,7 +3,7 @@ CC      := aarch64-unknown-linux-musl-gcc
 CFLAGS  := -static -no-pie -Os -Wall
 OUT     := build
 
-PROGS   := hello
+PROGS   := hello fcat
 
 all: $(PROGS:%=$(OUT)/%)
 

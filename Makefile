@@ -5,7 +5,7 @@ KERNEL   := target/$(TARGET)/$(PROFILE)/kernel
 IMAGE    := target/$(TARGET)/$(PROFILE)/kos.img
 INITRAMFS:= target/initramfs.cpio
 OBJCOPY  := aarch64-none-elf-objcopy
-AGENTS   := pea vfs tty
+AGENTS   := pea vfs tty ramfs
 
 .PHONY: all build agents userland initramfs run gdb test clippy book serve-book clean
 
