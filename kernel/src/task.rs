@@ -182,6 +182,93 @@ pub fn spawn_at(
     slot
 }
 
+/// fork(): duplica al agente actual — dominio copiado página a página,
+/// TrapFrame idéntico salvo x0 = 0 (así el hijo "retorna 0" del clone).
+pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
+    let (child_asp, brk, mmap_next) = {
+        let table = agents();
+        let p = table[current_id()].as_ref().unwrap();
+        (p.aspace.as_ref().expect("fork sin dominio").duplicate(), p.brk, p.mmap_next)
+    };
+
+    let slot = agents()
+        .iter()
+        .position(|a| a.is_none())
+        .expect("tabla de agentes llena");
+
+    let kstack_pa =
+        FRAMES.lock().alloc_contiguous(KSTACK_PAGES).expect("sin memoria para kstack");
+    let kstack_top = pa_to_va(kstack_pa) + (KSTACK_PAGES as u64 * PAGE_SIZE);
+    let frame_va = kstack_top - core::mem::size_of::<TrapFrame>() as u64;
+    unsafe {
+        let frame = frame_va as *mut TrapFrame;
+        frame.write(TrapFrame {
+            x: parent_frame.x,
+            x30: parent_frame.x30,
+            sp_el0: parent_frame.sp_el0,
+            elr: parent_frame.elr,
+            spsr: parent_frame.spsr,
+        });
+        (*frame).x[0] = 0; // el hijo ve 0
+    }
+
+    let mut ctx = Context::default();
+    ctx.sp = frame_va;
+    ctx.lr = ret_to_user as usize as u64;
+
+    // El hijo hereda también el estado FP del padre, tal cual.
+    let fp = {
+        let table = agents();
+        let p = table[current_id()].as_ref().unwrap();
+        Box::new(FpState { q: p.fp.q, fpsr: p.fp.fpsr, fpcr: p.fp.fpcr })
+    };
+
+    agents()[slot] = Some(Box::new(Agent {
+        id: slot,
+        state: State::Ready,
+        ctx,
+        aspace: Some(child_asp),
+        mbox: alloc::collections::VecDeque::new(),
+        notif: 0,
+        privileged: false,
+        brk,
+        mmap_next,
+        fp,
+        kstack_pa,
+    }));
+    slot
+}
+
+/// execve(): sustituye el dominio del agente actual por una imagen nueva.
+/// El TrapFrame se reescribe entero; al eret, el programa nuevo despega.
+pub fn exec_current(
+    frame: &mut TrapFrame,
+    aspace: AddrSpace,
+    entry: u64,
+    sp: u64,
+    brk: u64,
+) {
+    let cur = current_id();
+    {
+        let table = agents();
+        let a = table[cur].as_mut().unwrap();
+        a.aspace = Some(aspace); // el viejo se libera aquí
+        a.brk = brk;
+        a.mmap_next = 0x10_0000_0000;
+        // TTBR0 apunta aún a las tablas viejas (¡ya liberadas!): cargar
+        // las nuevas y purgar lo que el TLB recuerde de este ASID.
+        let asid = (cur as u64) & 0xff;
+        let ttbr0 = a.aspace.as_ref().unwrap().l0_pa | (asid << 48);
+        crate::cpu::write_sysreg!(ttbr0_el1, ttbr0);
+        unsafe { core::arch::asm!("tlbi vmalle1", "dsb ish", "isb") };
+    }
+    frame.x = [0; 30];
+    frame.x30 = 0;
+    frame.sp_el0 = sp;
+    frame.elr = entry;
+    frame.spsr = 0;
+}
+
 /// Elige el siguiente Ready (round-robin) y salta a él.
 /// Debe llamarse con IRQs enmascaradas; al volver (cuando alguien nos
 /// re-planifique) seguimos con ellas igual que estaban.

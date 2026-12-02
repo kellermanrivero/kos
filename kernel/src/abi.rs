@@ -70,11 +70,26 @@ fn name(n: u64) -> &'static str {
     }
 }
 
+const SYS_GETPID: u64 = 172;
+const SYS_GETPPID: u64 = 173;
+const SYS_CLONE: u64 = 220;
+const SYS_EXECVE: u64 = 221;
+const SYS_WAIT4: u64 = 260;
+
 /// Despacho del puente. Devuelve el valor para x0 del llamador.
 pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
     let n = frame.x[8];
     let (a0, a1, a2) = (frame.x[0], frame.x[1], frame.x[2]);
     match n {
+        SYS_CLONE => sys_fork(frame, a1),
+        SYS_EXECVE => sys_execve(frame, a0, a1),
+        SYS_WAIT4 => sys_wait4(a1),
+        SYS_GETPID => task::current_id() as i64,
+        SYS_GETPPID => {
+            let msg = Message::new(tag::PROC_PPID);
+            let r = pea_rpc(msg);
+            r.data[0] as i64
+        }
         SYS_WRITE => sys_write(a0, a1, a2 as usize),
         SYS_WRITEV => sys_writev(a0, a1, a2 as usize),
         SYS_OPENAT => sys_openat(a1),
@@ -85,12 +100,18 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
         SYS_NEWFSTATAT => sys_newfstatat(a1, a2, frame.x[3]),
         SYS_FACCESSAT => sys_faccessat(a1),
         SYS_EXIT | SYS_EXIT_GROUP => {
-            println!("[kernel] POSIX exit({}) del agente {}", a0 as i64, task::current_id());
+            // Avisar al PEA (contabilidad de zombies y waits) y morir.
+            let mut msg = Message::new(tag::PROC_EXIT);
+            msg.data[0] = a0 & 0xff;
+            let _ = ipc::ksend(agents::PEA as usize, msg);
             task::exit_current();
         }
         SYS_SET_TID_ADDRESS => task::current_id() as i64,
         SYS_IOCTL => 0, // "sí, soy una terminal" — suficiente para stdio
         SYS_FCNTL => 0, // F_SETFD y compañía: asentimos
+        134 | 135 => 0, // rt_sigaction/rt_sigprocmask: sin señales aún
+                        // (musl las invoca en cada fork; asentir es seguro
+                        // mientras nadie dependa de recibirlas)
         SYS_MPROTECT => 0, // los permisos ya son razonables
         SYS_MUNMAP => 0, // de momento, fugar es un plan válido
         SYS_BRK => sys_brk(a0),
@@ -323,6 +344,144 @@ fn sys_faccessat(path_va: u64) -> i64 {
     }
     sys_close(fd as u64);
     0
+}
+
+/// RPC con el PEA en nombre del agente actual.
+fn pea_rpc(msg: Message) -> Message {
+    let r = ipc::ksend(agents::PEA as usize, msg);
+    if r < 0 {
+        let mut m = Message::new(0);
+        m.data[0] = r as u64;
+        return m;
+    }
+    ipc::krecv(agents::PEA as u64)
+}
+
+/// fork, disfrazado de clone(SIGCHLD, 0, ...) como hace musl.
+fn sys_fork(frame: &TrapFrame, child_stack: u64) -> i64 {
+    if child_stack != 0 {
+        println!("[kernel] clone con pila propia (¿hilos?): no soportado");
+        return ENOSYS;
+    }
+    let child = task::fork_current(frame);
+    // Contarle al PEA la paternidad (asíncrono; el PEA siempre escucha).
+    let mut msg = Message::new(tag::PROC_BORN);
+    msg.data[0] = child as u64;
+    let _ = ipc::ksend(agents::PEA as usize, msg);
+    child as i64
+}
+
+/// Lee una cadena ≤63 bytes de la VA dada (para argv).
+fn read_cstr64(va: u64) -> Option<([u8; 64], usize)> {
+    let mut buf = [0u8; 64];
+    for i in 0..63 {
+        let mut b = [0u8; 1];
+        if !copy_from_user(va + i as u64, &mut b) {
+            return None;
+        }
+        if b[0] == 0 {
+            return Some((buf, i));
+        }
+        buf[i] = b[0];
+    }
+    Some((buf, 63))
+}
+
+/// Lee el binario entero vía VFS (en trozos de 32 bytes — honesto y
+/// suficiente: un sh estático tarda décimas de segundo).
+fn slurp_via_vfs(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let mut open = Message::new(tag::OPEN);
+    open.put_bytes(path);
+    let fd = vfs_rpc(open).data[0] as i64;
+    if fd < 0 {
+        return None;
+    }
+    let mut stat = Message::new(tag::STAT);
+    stat.data[0] = fd as u64;
+    let size = vfs_rpc(stat).data[0] as usize;
+
+    let mut out = alloc::vec::Vec::with_capacity(size);
+    loop {
+        let mut rd = Message::new(tag::READ);
+        rd.data[0] = fd as u64;
+        rd.data[2] = 32;
+        let r = vfs_rpc(rd);
+        if (r.data[0] as i64) < 0 {
+            break;
+        }
+        let mut bytes = [0u8; 32];
+        let n = r.get_bytes(&mut bytes);
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&bytes[..n]);
+    }
+    let mut close = Message::new(tag::CLOSE);
+    close.data[0] = fd as u64;
+    let _ = vfs_rpc(close);
+    Some(out)
+}
+
+/// execve(path, argv, envp): la metamorfosis.
+fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64) -> i64 {
+    let (pbuf, plen) = match read_cstr(path_va) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let path = &pbuf[..plen];
+    let path_stripped = if path.first() == Some(&b'/') { &path[1..] } else { path };
+
+    // argv: hasta 15 cadenas de ≤63 bytes, leídas ANTES de tocar nada.
+    let mut args_buf: [([u8; 64], usize); 16] = [([0; 64], 0); 16];
+    let mut argc = 0usize;
+    while argc < 15 {
+        let mut p = [0u8; 8];
+        if !copy_from_user(argv_va + (argc as u64) * 8, &mut p) {
+            break;
+        }
+        let ptr = u64::from_le_bytes(p);
+        if ptr == 0 {
+            break;
+        }
+        match read_cstr64(ptr) {
+            Some(s) => args_buf[argc] = s,
+            None => break,
+        }
+        argc += 1;
+    }
+
+    let Some(file) = slurp_via_vfs(path_stripped) else { return -2 }; // -ENOENT
+    let Some((mut asp, entry, image_end)) = crate::bootimg::build_image(&file) else {
+        return -8; // -ENOEXEC
+    };
+
+    // La pila nueva, musl-correcta.
+    let mut args: [&str; 16] = [""; 16];
+    for i in 0..argc {
+        args[i] = core::str::from_utf8(&args_buf[i].0[..args_buf[i].1]).unwrap_or("");
+    }
+    let seed = crate::cpu::read_sysreg!(cntpct_el0);
+    let mut random = [0u8; 16];
+    random[..8].copy_from_slice(&seed.to_le_bytes());
+    random[8..].copy_from_slice(&(!seed).to_le_bytes());
+    let (stack_img, sp) =
+        kernel::ustack::build(&args[..argc], &["TERM=vt100"], &random, crate::bootimg::STACK_TOP);
+    asp.write(sp, &stack_img);
+
+    use kernel::mm::PAGE_SIZE;
+    task::exec_current(frame, asp, entry, sp, (image_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+    0
+}
+
+/// wait4: la espera se la queda el PEA; nosotros solo traducimos.
+fn sys_wait4(wstatus_va: u64) -> i64 {
+    let msg = Message::new(tag::PROC_WAIT);
+    let r = pea_rpc(msg);
+    let pid = r.data[0] as i64;
+    if pid >= 0 && wstatus_va != 0 {
+        copy_to_user(wstatus_va, &(r.data[1] as u32).to_le_bytes());
+    }
+    pid
 }
 
 /// mmap anónimo: el malloc de musl vive de esto.

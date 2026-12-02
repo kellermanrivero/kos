@@ -34,7 +34,7 @@ const RAMFS_WIN: u64 = 0x1000_0000;
 /// un binario pequeño suelen hacerlo): mapear por segmento pisaría la
 /// página dos veces. Por eso primero se calcula la UNIÓN de permisos de
 /// cada página, se mapea una sola vez, y después se vuelcan los datos.
-fn build_image(elf_bytes: &[u8]) -> Option<(AddrSpace, u64, u64)> {
+pub fn build_image(elf_bytes: &[u8]) -> Option<(AddrSpace, u64, u64)> {
     use alloc::collections::BTreeMap;
 
     let elf = Elf::parse(elf_bytes).ok()?;

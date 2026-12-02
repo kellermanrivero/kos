@@ -167,6 +167,55 @@ impl AddrSpace {
     }
 }
 
+impl AddrSpace {
+    /// Clona el espacio completo para fork(): recorre las tablas del
+    /// padre y copia cada página mapeada a un marco nuevo del hijo, con
+    /// los mismos permisos. Copia ansiosa — sin copy-on-write, y el libro
+    /// lo confiesa: COW es una optimización, no un requisito.
+    pub fn duplicate(&self) -> AddrSpace {
+        let mut child = AddrSpace::new();
+        self.walk_leaves(self.l0_pa, 0, 0, &mut |va, entry| {
+            let src_pa = entry & 0x0000_ffff_ffff_f000;
+            let attr_device = entry & PTE_ATTR_NORMAL == 0;
+            if attr_device {
+                // Ventanas MMIO (solo agentes privilegiados): no se heredan.
+                return;
+            }
+            let dst_pa = FRAMES.lock().alloc().expect("fork sin memoria");
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    pa_to_va(src_pa) as *const u8,
+                    pa_to_va(dst_pa) as *mut u8,
+                    PAGE_SIZE as usize,
+                );
+            }
+            child.frames.push(dst_pa);
+            let flags = entry & !0x0000_ffff_ffff_f000;
+            let slot = child.walk(va);
+            unsafe { slot.write(dst_pa | flags) };
+        });
+        child
+    }
+
+    /// Visita cada entrada hoja (L3 válida) con su VA.
+    fn walk_leaves(&self, table_pa: u64, level: usize, va_base: u64, f: &mut impl FnMut(u64, u64)) {
+        let table = pa_to_va(table_pa) as *const u64;
+        for idx in 0..512usize {
+            let entry = unsafe { table.add(idx).read() };
+            if entry & PTE_VALID == 0 {
+                continue;
+            }
+            let shift = 39 - 9 * level;
+            let va = va_base | (idx as u64) << shift;
+            if level == 3 {
+                f(va, entry);
+            } else {
+                self.walk_leaves(entry & 0x0000_ffff_ffff_f000, level + 1, va, f);
+            }
+        }
+    }
+}
+
 impl Drop for AddrSpace {
     fn drop(&mut self) {
         let mut fa = FRAMES.lock();

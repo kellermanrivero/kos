@@ -104,6 +104,20 @@ pub mod tag {
     pub const STAT: u32 = 0x1a;
     pub const STAT_R: u32 = 0x1b;
 
+    // --- Emulación POSIX (el puente ⇄ PEA) --------------------------------
+    /// "He tenido un hijo": data[0] = id del hijo. Sin respuesta.
+    pub const PROC_BORN: u32 = 0x30;
+    /// "Muero": data[0] = código de salida. Sin respuesta (el agente ya
+    /// no existe cuando el PEA lo procesa).
+    pub const PROC_EXIT: u32 = 0x31;
+    /// wait4: bloquea hasta que un hijo muera. → PROC_WAIT_R.
+    pub const PROC_WAIT: u32 = 0x32;
+    /// data[0] = pid del hijo (o -ECHILD), data[1] = wstatus.
+    pub const PROC_WAIT_R: u32 = 0x33;
+    /// getppid. → data[0] = pid del padre (0 si huérfano).
+    pub const PROC_PPID: u32 = 0x34;
+    pub const PROC_PPID_R: u32 = 0x35;
+
     // --- VFS ⇄ sistemas de archivos (ramfs, ext2) -------------------------
     /// Resolver ruta (bytes inline) → data[0]=id de nodo o -errno,
     /// data[1]=tamaño, data[2]=1 si es directorio.
