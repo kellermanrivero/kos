@@ -6,6 +6,11 @@
 #[macro_use]
 pub mod uart;
 
+pub mod cpu;
+pub mod gic;
+pub mod timer;
+pub mod trap;
+
 use core::panic::PanicInfo;
 use kernel::{fdt::Fdt, hw::Hardware};
 
@@ -46,7 +51,14 @@ pub extern "C" fn kmain(dtb: *const u8) -> ! {
         println!("[kernel]   reservado {:#x} + {:#x}", addr, size);
     }
 
-    println!("[kernel] nada más que hacer por ahora; durmiendo.");
+    // Excepciones e interrupciones: vectores, GIC y el metrónomo.
+    trap::init();
+    gic::init(hw.gicd_base, hw.gicc_base);
+    gic::enable(hw.timer_irq);
+    timer::init(hw.timer_irq);
+    cpu::enable_irqs();
+    println!("[kernel] interrupciones activas; timer a {} Hz", timer::HZ);
+
     wfe_forever()
 }
 

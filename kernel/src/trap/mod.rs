@@ -1,0 +1,92 @@
+//! Excepciones de EL1: tabla de vectores, TrapFrame y despacho.
+
+use crate::cpu::{read_sysreg, write_sysreg};
+use crate::{gic, println, timer};
+
+core::arch::global_asm!(include_str!("vectors.s"));
+
+extern "C" {
+    static __vectors: u8;
+}
+
+/// El contexto completo de la CPU en el momento de la excepción.
+/// El layout DEBE cuadrar con kernel_entry/kernel_exit en vectors.s.
+#[repr(C)]
+pub struct TrapFrame {
+    pub x: [u64; 30], // x0..x29
+    pub x30: u64,
+    pub sp_el0: u64,
+    pub elr: u64,  // dónde volver (la instrucción interrumpida)
+    pub spsr: u64, // el PSTATE del interrumpido
+}
+
+/// Clases que nos pasa vectors.s en x1.
+const K_EL1_SYNC: u64 = 0;
+const K_EL1_IRQ: u64 = 1;
+const K_EL0_SYNC: u64 = 2;
+const K_EL0_IRQ: u64 = 3;
+
+/// Instala la tabla de vectores. A partir de aquí, ningún abort es silencioso.
+pub fn init() {
+    let vbar = unsafe { &__vectors as *const _ as u64 };
+    write_sysreg!(vbar_el1, vbar);
+    crate::cpu::isb();
+}
+
+/// Nombre legible de la clase de excepción síncrona (ESR_EL1.EC).
+fn ec_name(ec: u64) -> &'static str {
+    match ec {
+        0x01 => "WF* atrapado",
+        0x0e => "estado PC ilegal",
+        0x15 => "SVC (syscall)",
+        0x18 => "acceso a sysreg atrapado",
+        0x20 => "instruction abort (EL0)",
+        0x21 => "instruction abort (EL1)",
+        0x22 => "PC desalineado",
+        0x24 => "data abort (EL0)",
+        0x25 => "data abort (EL1)",
+        0x26 => "SP desalineado",
+        0x2c => "trap de FP (EL0)",
+        0x30 => "breakpoint",
+        0x3c => "BRK",
+        _ => "¿?",
+    }
+}
+
+fn dump_sync(frame: &TrapFrame, from: &str) -> ! {
+    let esr = read_sysreg!(esr_el1);
+    let far = read_sysreg!(far_el1);
+    let ec = (esr >> 26) & 0x3f;
+    println!();
+    println!("[kernel] *** EXCEPCIÓN SÍNCRONA desde {} ***", from);
+    println!("[kernel] ESR  = {:#018x}  EC={:#x} ({})", esr, ec, ec_name(ec));
+    println!("[kernel] FAR  = {:#018x}  (dirección que falló, si aplica)", far);
+    println!("[kernel] ELR  = {:#018x}  (instrucción culpable)", frame.elr);
+    println!("[kernel] SPSR = {:#018x}", frame.spsr);
+    panic!("excepción síncrona no manejada");
+}
+
+/// Punto de entrada común desde vectors.s.
+#[no_mangle]
+extern "C" fn trap_handler(frame: &mut TrapFrame, kind: u64) {
+    match kind {
+        K_EL1_IRQ | K_EL0_IRQ => handle_irq(),
+        K_EL1_SYNC => dump_sync(frame, "EL1"),
+        K_EL0_SYNC => dump_sync(frame, "EL0"), // será la puerta de las syscalls
+        _ => {
+            println!("[kernel] *** excepción inesperada, clase {} ***", kind);
+            dump_sync(frame, "vector imprevisto")
+        }
+    }
+}
+
+fn handle_irq() {
+    // El GIC nos dice quién interrumpe; ack y eoi son parte del contrato.
+    while let Some(irq) = gic::ack() {
+        match irq {
+            n if n == timer::IRQ.load(core::sync::atomic::Ordering::Relaxed) => timer::handle(),
+            other => println!("[kernel] IRQ {} sin dueño", other),
+        }
+        gic::eoi(irq);
+    }
+}
