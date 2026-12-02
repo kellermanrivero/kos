@@ -1,7 +1,7 @@
 //! Excepciones de EL1: tabla de vectores, TrapFrame y despacho.
 
 use crate::cpu::{read_sysreg, write_sysreg};
-use crate::{gic, println, timer};
+use crate::{gic, timer};
 
 core::arch::global_asm!(include_str!("vectors.s"));
 
@@ -70,12 +70,64 @@ fn dump_sync(frame: &TrapFrame, from: &str) -> ! {
 #[no_mangle]
 extern "C" fn trap_handler(frame: &mut TrapFrame, kind: u64) {
     match kind {
-        K_EL1_IRQ | K_EL0_IRQ => handle_irq(),
+        K_EL1_IRQ => handle_irq(),
+        K_EL0_IRQ => {
+            handle_irq();
+            // Si el tick lo pidió, este es el momento de cambiar de agente:
+            // su TrapFrame ya está completo en su pila de kernel.
+            crate::task::maybe_resched();
+        }
+        K_EL0_SYNC => el0_sync(frame),
         K_EL1_SYNC => dump_sync(frame, "EL1"),
-        K_EL0_SYNC => dump_sync(frame, "EL0"), // será la puerta de las syscalls
         _ => {
             println!("[kernel] *** excepción inesperada, clase {} ***", kind);
             dump_sync(frame, "vector imprevisto")
+        }
+    }
+}
+
+/// Excepción síncrona desde un agente: o es una syscall o es un fault.
+fn el0_sync(frame: &mut TrapFrame) {
+    let esr = read_sysreg!(esr_el1);
+    let ec = (esr >> 26) & 0x3f;
+    match ec {
+        0x15 => syscall(frame),
+        _ => {
+            // Un fault de agente: diagnóstico y pena capital (al agente).
+            let far = read_sysreg!(far_el1);
+            println!();
+            println!(
+                "[kernel] agente {} abatido: {} (ESR={:#x}, FAR={:#x}, ELR={:#x})",
+                crate::task::current_id(),
+                ec_name(ec),
+                esr,
+                far,
+                frame.elr
+            );
+            crate::task::exit_current();
+        }
+    }
+}
+
+/// El despacho de syscalls, versión embrionaria. Crecerá hasta ser el
+/// puente POSIX del capítulo 7.
+fn syscall(frame: &mut TrapFrame) {
+    match frame.x[8] {
+        // 1000: "imprime el carácter de x0" (solo para la demo del cap. 5).
+        // No toca x0: la demo reutiliza la letra en cada vuelta.
+        1000 => crate::uart::putc(frame.x[0] as u8),
+        // 93: exit(code) — el número de Linux, desde ya.
+        93 => {
+            println!(
+                "[kernel] agente {} termina con código {}",
+                crate::task::current_id(),
+                frame.x[0]
+            );
+            crate::task::exit_current();
+        }
+        n => {
+            println!("[kernel] syscall desconocida {} del agente {}", n, crate::task::current_id());
+            frame.x[0] = (-38i64) as u64; // -ENOSYS
         }
     }
 }

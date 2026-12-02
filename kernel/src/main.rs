@@ -8,10 +8,12 @@ extern crate alloc;
 #[macro_use]
 pub mod uart;
 
+pub mod aspace;
 pub mod cpu;
 pub mod gic;
 pub mod heap;
 pub mod sync;
+pub mod task;
 pub mod timer;
 pub mod trap;
 
@@ -121,7 +123,14 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
         );
     }
 
-    wfe_forever()
+    // Los primeros habitantes: dos agentes de demostración en EL0.
+    task::init_idle();
+    let a = task::spawn_demo(b'A');
+    let b = task::spawn_demo(b'B');
+    println!("[kernel] agentes {} y {} creados; cediendo la CPU...", a, b);
+    println!();
+
+    task::idle_loop()
 }
 
 fn wfe_forever() -> ! {

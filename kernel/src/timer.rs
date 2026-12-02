@@ -29,11 +29,9 @@ pub fn init(irq: u32) {
     write_sysreg!(cntp_ctl_el0, 1); // ENABLE=1, IMASK=0
 }
 
-/// Atiende el tick: rearma y cuenta. (El planificador se enganchará aquí.)
+/// Atiende el tick: rearma, cuenta y avisa al planificador.
 pub fn handle() {
     write_sysreg!(cntp_tval_el0, TVAL.load(Ordering::Relaxed));
-    let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    if t % HZ == 0 {
-        crate::println!("[kernel] tick: {} s de uptime", t / HZ);
-    }
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::task::on_tick();
 }
