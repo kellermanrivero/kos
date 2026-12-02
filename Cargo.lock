@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "blk"
+version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]
+
+[[package]]
+name = "ext2"
+version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]
+
+[[package]]
 name = "kernel"
 version = "0.1.0"
 dependencies = [

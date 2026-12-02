@@ -54,6 +54,11 @@ pub mod sys {
     /// map_phys(pa, va, len) — mapear MMIO en el dominio del llamador.
     /// Solo agentes privilegiados (los del boot image).
     pub const MAP_PHYS: u64 = 0x1020;
+    /// alloc_dma(va, len) → pa. Memoria físicamente contigua, mapeada en
+    /// `va` del llamador, con su física de vuelta (para los anillos y
+    /// buffers que el dispositivo virtio lee por detrás del MMU).
+    /// Solo agentes privilegiados.
+    pub const ALLOC_DMA: u64 = 0x1021;
     /// putc de depuración (se irá cuando exista el agente tty).
     pub const DEBUG_PUTC: u64 = 1000;
     /// exit(code) — número de Linux, compartido con el puente POSIX.
@@ -73,6 +78,7 @@ pub mod agents {
     pub const TTY: u32 = 3; // driver de consola (PL011)
     pub const RAMFS: u32 = 4; // sistema de archivos del initramfs
     pub const BLK: u32 = 5; // driver de disco virtio-blk
+    pub const EXT2: u32 = 6; // sistema de archivos del disco
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -117,6 +123,13 @@ pub mod tag {
     /// getppid. → data[0] = pid del padre (0 si huérfano).
     pub const PROC_PPID: u32 = 0x34;
     pub const PROC_PPID_R: u32 = 0x35;
+
+    // --- Disco (ext2 ⇄ blk) ----------------------------------------------
+    /// Leer del disco: data[0]=byte offset absoluto, data[1]=len (≤32).
+    /// El driver cachea el sector: leer secuencial es barato.
+    pub const BLK_READ: u32 = 0x40;
+    /// data[0]=0 ok / -errno; bytes inline.
+    pub const BLK_READ_R: u32 = 0x41;
 
     // --- VFS ⇄ sistemas de archivos (ramfs, ext2) -------------------------
     /// Resolver ruta (bytes inline) → data[0]=id de nodo o -errno,

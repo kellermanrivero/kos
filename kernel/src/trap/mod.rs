@@ -138,6 +138,9 @@ fn syscall(frame: &mut TrapFrame) {
         sys::MAP_PHYS => {
             frame.x[0] = crate::ipc::sys_map_phys(frame.x[0], frame.x[1], frame.x[2]) as u64;
         }
+        sys::ALLOC_DMA => {
+            frame.x[0] = crate::ipc::sys_alloc_dma(frame.x[0], frame.x[1]) as u64;
+        }
         // putc de depuración (no toca x0: las demos reutilizan la letra).
         sys::DEBUG_PUTC => crate::uart::putc(frame.x[0] as u8),
         // 93: exit(code) — el número de Linux, desde ya.

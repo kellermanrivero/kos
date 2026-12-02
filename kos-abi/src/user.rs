@@ -63,6 +63,12 @@ pub fn map_phys(pa: u64, va: u64, len: u64) -> i64 {
     syscall3(crate::sys::MAP_PHYS, pa, va, len)
 }
 
+/// Memoria DMA: contigua en físico, mapeada en `va`; devuelve la física
+/// (o -errno). Para los anillos y buffers que lee el dispositivo.
+pub fn alloc_dma(va: u64, len: u64) -> i64 {
+    syscall3(crate::sys::ALLOC_DMA, va, len, 0)
+}
+
 pub fn debug_putc(c: u8) {
     syscall3(crate::sys::DEBUG_PUTC, c as u64, 0, 0);
 }

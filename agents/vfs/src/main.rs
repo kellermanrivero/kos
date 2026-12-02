@@ -24,9 +24,12 @@ const ENAMETOOLONG: i64 = -36;
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     Free,
-    /// Un archivo o directorio del ramfs: id del nodo + metadatos.
-    Ram { id: u64, size: u64, is_dir: bool },
+    /// Un archivo o directorio de un FS: qué agente lo sirve + id + metadatos.
+    Fs { fs: u32, id: u64, size: u64, is_dir: bool },
 }
+
+/// El id que el ramfs usa para su raíz (ver agents/ramfs).
+const RAMFS_ROOT: u64 = 0x7fff_ffff;
 
 #[derive(Clone, Copy)]
 struct Fd {
@@ -34,9 +37,11 @@ struct Fd {
     node: Node,
     /// offset de lectura, o índice de readdir si es directorio.
     pos: u64,
+    /// ¿ya emitimos la entrada sintética "disk" en el readdir de la raíz?
+    disk_emitted: bool,
 }
 
-const FREE: Fd = Fd { owner: 0, node: Node::Free, pos: 0 };
+const FREE: Fd = Fd { owner: 0, node: Node::Free, pos: 0, disk_emitted: false };
 static mut FDS: [Fd; MAX_FDS] = [FREE; MAX_FDS];
 
 fn fds() -> &'static mut [Fd; MAX_FDS] {
@@ -44,35 +49,61 @@ fn fds() -> &'static mut [Fd; MAX_FDS] {
     unsafe { &mut *core::ptr::addr_of_mut!(FDS) }
 }
 
-/// RPC bloqueante con el ramfs.
-fn ramfs_call(msg: &Message) -> Message {
+/// RPC bloqueante con un sistema de archivos (ramfs o ext2: contestan
+/// al vuelo). Si el agente no existe (sin disco), error.
+fn fs_call(fs: u32, msg: &Message) -> Option<Message> {
     let mut reply = Message::new(0);
-    user::call(agents::RAMFS, msg, &mut reply);
-    reply
+    (user::call(fs, msg, &mut reply) >= 0).then_some(reply)
 }
 
-fn do_open(from: u32, msg: &Message) -> (i64, u64, bool) {
+/// ¿A qué FS pertenece esta ruta? Devuelve (agente, ruta interna).
+fn route(path: &[u8]) -> (u32, &[u8]) {
+    if path == b"disk" {
+        return (agents::EXT2, b"");
+    }
+    if let Some(rest) = path.strip_prefix(b"disk/") {
+        return (agents::EXT2, rest);
+    }
+    (agents::RAMFS, path)
+}
+
+fn do_open(from: u32, msg: &Message) -> i64 {
     let mut path = [0u8; 32];
     let len = msg.get_bytes(&mut path);
     if len == 32 {
-        return (ENAMETOOLONG, 0, false);
+        return ENAMETOOLONG;
     }
+    let (fs, sub) = route(&path[..len]);
     let mut lookup = Message::new(tag::LOOKUP);
-    lookup.put_bytes(&path[..len]);
-    let r = ramfs_call(&lookup);
-    let id = r.data[0] as i64;
-    if id < 0 {
-        return (ENOENT, 0, false);
+    lookup.put_bytes(sub);
+    let Some(r) = fs_call(fs, &lookup) else { return ENOENT };
+    if (r.data[0] as i64) < 0 {
+        return ENOENT;
     }
     let Some(slot) = fds().iter().position(|f| f.node == Node::Free) else {
-        return (-24, 0, false); // -EMFILE
+        return -24; // -EMFILE
     };
     fds()[slot] = Fd {
         owner: from,
-        node: Node::Ram { id: r.data[0], size: r.data[1], is_dir: r.data[2] != 0 },
+        node: Node::Fs { fs, id: r.data[0], size: r.data[1], is_dir: r.data[2] != 0 },
         pos: 0,
+        disk_emitted: false,
     };
-    (slot as i64 + 3, r.data[1], r.data[2] != 0) // los fd públicos empiezan en 3
+    slot as i64 + 3 // los fd públicos empiezan en 3
+}
+
+/// ¿Hay disco? Se pregunta una vez (LOOKUP de la raíz al ext2) y se
+/// recuerda: si el agente no existe, el send falla al instante.
+fn disk_present() -> bool {
+    static mut PRESENT: Option<bool> = None;
+    unsafe {
+        let p = &mut *core::ptr::addr_of_mut!(PRESENT);
+        *p.get_or_insert_with(|| {
+            let mut probe = Message::new(tag::LOOKUP);
+            probe.put_bytes(b"");
+            fs_call(agents::EXT2, &probe).is_some()
+        })
+    }
 }
 
 /// Devuelve el Fd si pertenece a quien pregunta.
@@ -106,8 +137,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
 
             tag::OPEN => {
                 reply.tag = tag::OPEN_R;
-                let (fd, _, _) = do_open(from, &msg);
-                reply.data[0] = fd as u64;
+                reply.data[0] = do_open(from, &msg) as u64;
             }
 
             tag::CLOSE => {
@@ -145,18 +175,18 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 match get(from, fd) {
                     Some(i) => {
                         let f = &fds()[i];
-                        let Node::Ram { id, .. } = f.node else { unreachable!() };
+                        let Node::Fs { fs, id, .. } = f.node else { unreachable!() };
                         let mut rd = Message::new(tag::FREAD);
                         rd.data[0] = id;
                         rd.data[1] = f.pos;
                         rd.data[2] = msg.data[2].min(32);
-                        let r = ramfs_call(&rd);
-                        if (r.data[0] as i64) < 0 {
-                            reply.data[0] = r.data[0];
-                        } else {
-                            let n = r.data[1];
-                            fds()[i].pos += n;
-                            reply.data = r.data;
+                        match fs_call(fs, &rd) {
+                            Some(r) if (r.data[0] as i64) >= 0 => {
+                                fds()[i].pos += r.data[1];
+                                reply.data = r.data;
+                            }
+                            Some(r) => reply.data[0] = r.data[0],
+                            None => reply.data[0] = (-5i64) as u64,
                         }
                     }
                     None => reply.data[0] = EBADF as u64,
@@ -168,18 +198,30 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 match get(from, msg.data[0]) {
                     Some(i) => {
                         let f = &fds()[i];
-                        let Node::Ram { id, is_dir, .. } = f.node else { unreachable!() };
+                        let Node::Fs { fs, id, is_dir, .. } = f.node else { unreachable!() };
                         if !is_dir {
                             reply.data[0] = ENOTDIR as u64;
                         } else {
                             let mut rd = Message::new(tag::FREADDIR);
                             rd.data[0] = id;
                             rd.data[1] = f.pos;
-                            let r = ramfs_call(&rd);
+                            let r = fs_call(fs, &rd).unwrap_or(Message::new(0));
                             if r.data[1] > 0 {
                                 fds()[i].pos += 1;
+                                reply.data = r.data;
+                            } else if fs == agents::RAMFS
+                                && id == RAMFS_ROOT
+                                && !f.disk_emitted
+                                && disk_present()
+                            {
+                                // El montaje sintético: "/disk" aparece al
+                                // final del listado de la raíz.
+                                fds()[i].disk_emitted = true;
+                                reply.put_bytes(b"disk");
+                                reply.data[0] = 4; // DT_DIR
+                            } else {
+                                reply.data = r.data;
                             }
-                            reply.data = r.data;
                         }
                     }
                     None => reply.data[0] = EBADF as u64,
@@ -190,7 +232,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.tag = tag::STAT_R;
                 match get(from, msg.data[0]) {
                     Some(i) => {
-                        let Node::Ram { size, is_dir, .. } = fds()[i].node else {
+                        let Node::Fs { size, is_dir, .. } = fds()[i].node else {
                             unreachable!()
                         };
                         reply.data[0] = size;

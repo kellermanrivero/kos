@@ -4,12 +4,14 @@ PROFILE  := release
 KERNEL   := target/$(TARGET)/$(PROFILE)/kernel
 IMAGE    := target/$(TARGET)/$(PROFILE)/kos.img
 INITRAMFS:= target/initramfs.cpio
+DISK     := target/disk.img
+MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)
 OBJCOPY  := aarch64-none-elf-objcopy
-AGENTS   := pea vfs tty ramfs
+AGENTS   := pea vfs tty ramfs blk ext2
 
 .PHONY: all build agents userland initramfs run gdb test clippy book serve-book clean
 
-all: build initramfs
+all: build initramfs disk
 
 # El ELF conserva los símbolos (para gdb); la imagen plana con cabecera
 # Linux-AArch64 es lo que arranca QEMU (así nos pasa DTB e initrd en x0).
@@ -32,8 +34,18 @@ initramfs: agents userland
 	printf 'Bienvenido a K OS: un microkernel de agentes.\n' > target/initramfs/etc/motd
 	python3 scripts/mkinitramfs.py $(INITRAMFS) target/initramfs
 
-run: build initramfs
-	scripts/run-qemu.sh $(IMAGE) -initrd $(INITRAMFS)
+# El disco: un ext2 de verdad, poblado sin montar nada (mke2fs -d).
+disk:
+	rm -rf target/diskroot
+	mkdir -p target/diskroot/docs
+	printf 'Hola desde un disco virtio-blk con ext2.\nCada byte de este archivo viajo: shell -> VFS -> ext2 -> blk -> virtqueue -> QEMU.\n' > target/diskroot/README
+	printf 'K OS: microkernel de agentes.\n' > target/diskroot/docs/nota.txt
+	$(MKE2FS) -q -F -b 1024 -t ext2 -d target/diskroot -I 128 $(DISK) 1m
+
+run: build initramfs disk
+	scripts/run-qemu.sh $(IMAGE) -initrd $(INITRAMFS) \
+	  -drive if=none,file=$(DISK),format=raw,id=hd0 \
+	  -device virtio-blk-device,drive=hd0
 
 # Espera a gdb/lldb en :1234 (usar `aarch64-none-elf-gdb $(KERNEL)` + target remote :1234)
 gdb: build initramfs
@@ -55,4 +67,4 @@ serve-book:
 clean:
 	cargo clean
 	$(MAKE) -C userland clean
-	rm -rf book/book target/initramfs $(INITRAMFS)
+	rm -rf book/book target/initramfs $(INITRAMFS) target/diskroot $(DISK)

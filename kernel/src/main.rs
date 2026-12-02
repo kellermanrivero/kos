@@ -131,7 +131,14 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
     task::init_idle();
     match bootimg::initrd_slice(hw.initrd) {
         Some(initrd) => {
-            bootimg::load_boot_agents(initrd, hw.uart_base, hw.initrd.unwrap().0);
+            let blk = bootimg::probe_virtio_blk(&hw);
+            match blk {
+                Some((base, irq)) => {
+                    println!("[kernel] disco virtio-blk en {:#x} (irq {})", base, irq)
+                }
+                None => println!("[kernel] sin disco virtio-blk"),
+            }
+            bootimg::load_boot_agents(initrd, hw.uart_base, hw.initrd.unwrap().0, blk);
             match bootimg::spawn_posix(initrd, "bin/init", &["/bin/init"]) {
                 Some(id) => println!("[kernel] /bin/init cargado como agente {}", id),
                 None => println!("[kernel] (sin bin/init en el initramfs)"),

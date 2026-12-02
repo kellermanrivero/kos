@@ -188,6 +188,34 @@ pub fn sys_irq_ack(irq: u64) -> i64 {
     0
 }
 
+/// alloc_dma(va, len) → pa: memoria físicamente contigua para drivers.
+pub fn sys_alloc_dma(va: u64, len: u64) -> i64 {
+    use crate::aspace::Perms;
+    use kernel::mm::{pa_to_va, PAGE_SIZE};
+
+    let cur = task::current_id();
+    let table = agents();
+    let a = table[cur].as_mut().unwrap();
+    if !a.privileged {
+        return kos_abi::EPERM;
+    }
+    if va % PAGE_SIZE != 0 || len == 0 {
+        return EINVAL;
+    }
+    let pages = ((len + PAGE_SIZE - 1) / PAGE_SIZE) as usize;
+    let Some(pa) = crate::FRAMES.lock().alloc_contiguous(pages) else {
+        return -12; // -ENOMEM
+    };
+    unsafe {
+        core::ptr::write_bytes(pa_to_va(pa) as *mut u8, 0, pages * PAGE_SIZE as usize)
+    };
+    let Some(asp) = a.aspace.as_mut() else { return EINVAL };
+    for i in 0..pages as u64 {
+        asp.map(va + i * PAGE_SIZE, pa + i * PAGE_SIZE, Perms::UserData);
+    }
+    pa as i64
+}
+
 /// Llamado por el handler de IRQ del kernel: convertir hardware en mensaje.
 pub fn deliver_irq(irq: u32) -> bool {
     let Some(owner) = irq_owners()[irq as usize] else { return false };

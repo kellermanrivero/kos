@@ -22,7 +22,23 @@ const MANIFEST: &[(&str, usize)] = &[
     ("boot/vfs", kos_abi::agents::VFS as usize),
     ("boot/tty", kos_abi::agents::TTY as usize),
     ("boot/ramfs", kos_abi::agents::RAMFS as usize),
+    ("boot/blk", kos_abi::agents::BLK as usize),
+    ("boot/ext2", kos_abi::agents::EXT2 as usize),
 ];
+
+/// Busca un virtio-blk entre los slots virtio-mmio del DTB.
+pub fn probe_virtio_blk(hw: &kernel::hw::Hardware) -> Option<(u64, u32)> {
+    for slot in hw.virtio_slots() {
+        let base = pa_to_va(slot.base);
+        // SAFETY: región MMIO anunciada por el DTB, mapeada como Device.
+        let magic = unsafe { core::ptr::read_volatile(base as *const u32) };
+        let device = unsafe { core::ptr::read_volatile((base + 8) as *const u32) };
+        if magic == 0x7472_6976 && device == 2 {
+            return Some((slot.base, slot.irq));
+        }
+    }
+    None
+}
 
 /// Dónde ve el agente ramfs el initramfs dentro de su dominio.
 const RAMFS_WIN: u64 = 0x1000_0000;
@@ -79,9 +95,23 @@ pub fn build_image(elf_bytes: &[u8]) -> Option<(AddrSpace, u64, u64)> {
 /// Carga y arranca los agentes del sistema del manifiesto.
 /// Al tty le llega la física de la UART en x0; al ramfs, su ventana al
 /// initramfs en (x0, x1).
-pub fn load_boot_agents(initrd: &[u8], uart_pa: u64, initrd_pa: u64) {
+pub fn load_boot_agents(
+    initrd: &[u8],
+    uart_pa: u64,
+    initrd_pa: u64,
+    blk: Option<(u64, u32)>,
+) {
     for &(path, slot) in MANIFEST {
+        // Sin disco virtio, el driver y su sistema de archivos sobran.
+        let is_disk = slot == kos_abi::agents::BLK as usize
+            || slot == kos_abi::agents::EXT2 as usize;
+        if is_disk && blk.is_none() {
+            continue;
+        }
         let Some(entry) = cpio::find(initrd, path) else {
+            if is_disk {
+                continue; // initramfs antiguo sin boot/blk: seguir sin disco
+            }
             panic!("boot image sin {path}");
         };
         let (mut asp, entry_va, _) =
@@ -90,6 +120,11 @@ pub fn load_boot_agents(initrd: &[u8], uart_pa: u64, initrd_pa: u64) {
         let (mut x0, mut x1) = (0u64, 0u64);
         if slot == kos_abi::agents::TTY as usize {
             x0 = uart_pa;
+        }
+        if slot == kos_abi::agents::BLK as usize {
+            let (base, irq) = blk.unwrap();
+            x0 = base;
+            x1 = irq as u64;
         }
         if slot == kos_abi::agents::RAMFS as usize {
             // Mapear el cpio (solo lectura) en su dominio, sin copiarlo.
