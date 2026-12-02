@@ -118,6 +118,32 @@ impl AddrSpace {
         }
     }
 
+    /// Copia desde el espacio del agente hacia el kernel.
+    pub fn read(&mut self, va: u64, out: &mut [u8]) -> bool {
+        let mut off = 0usize;
+        while off < out.len() {
+            let v = va + off as u64;
+            let entry = unsafe { self.walk(v).read() };
+            if entry & PTE_VALID == 0 {
+                return false; // VA sin mapear: el agente mintió
+            }
+            let pa = (entry & 0x0000_ffff_ffff_f000) + (v & (PAGE_SIZE - 1));
+            let chunk = core::cmp::min(
+                out.len() - off,
+                (PAGE_SIZE - (v & (PAGE_SIZE - 1))) as usize,
+            );
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    pa_to_va(pa) as *const u8,
+                    out.as_mut_ptr().add(off),
+                    chunk,
+                );
+            }
+            off += chunk;
+        }
+        true
+    }
+
     /// Copia `data` en el espacio del agente, en la VA dada (ya mapeada).
     /// Recorre las tablas para encontrar cada marco físico de destino.
     pub fn write(&mut self, va: u64, data: &[u8]) {

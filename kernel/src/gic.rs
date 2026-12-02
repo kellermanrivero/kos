@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // Registros del distributor (offsets sobre gicd_base).
 const GICD_CTLR: usize = 0x000;
 const GICD_ISENABLER: usize = 0x100; // 1 bit por IRQ: habilitar
+const GICD_ICENABLER: usize = 0x180; // 1 bit por IRQ: deshabilitar
 const GICD_IPRIORITYR: usize = 0x400; // 1 byte por IRQ: prioridad
 const GICD_ITARGETSR: usize = 0x800; // 1 byte por IRQ: a qué CPUs va
 
@@ -60,6 +61,14 @@ pub fn enable(irq: u32) {
         write8(gicd, GICD_ITARGETSR + irq as usize, 0x01);
     }
     write32(gicd, GICD_ISENABLER + reg, bit);
+}
+
+/// Enmascara una línea (hasta el próximo enable).
+pub fn disable(irq: u32) {
+    let gicd = GICD.load(Ordering::Relaxed);
+    let reg = (irq / 32) as usize * 4;
+    let bit = 1u32 << (irq % 32);
+    write32(gicd, GICD_ICENABLER + reg, bit);
 }
 
 /// Toma la IRQ activa (None si fue un espejismo).

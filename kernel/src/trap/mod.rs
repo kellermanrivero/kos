@@ -112,12 +112,25 @@ fn el0_sync(frame: &mut TrapFrame) {
 /// El despacho de syscalls, versión embrionaria. Crecerá hasta ser el
 /// puente POSIX del capítulo 7.
 fn syscall(frame: &mut TrapFrame) {
+    use kos_abi::sys;
     match frame.x[8] {
-        // 1000: "imprime el carácter de x0" (solo para la demo del cap. 5).
-        // No toca x0: la demo reutiliza la letra en cada vuelta.
-        1000 => crate::uart::putc(frame.x[0] as u8),
+        // El corazón: los mailboxes.
+        sys::SEND => {
+            frame.x[0] = crate::ipc::sys_send(frame.x[0] as usize, frame.x[1]) as u64;
+        }
+        sys::RECEIVE => {
+            frame.x[0] = crate::ipc::sys_receive(frame.x[0], frame.x[1]) as u64;
+        }
+        sys::IRQ_SUBSCRIBE => {
+            frame.x[0] = crate::ipc::sys_irq_subscribe(frame.x[0]) as u64;
+        }
+        sys::IRQ_ACK => {
+            frame.x[0] = crate::ipc::sys_irq_ack(frame.x[0]) as u64;
+        }
+        // putc de depuración (no toca x0: las demos reutilizan la letra).
+        sys::DEBUG_PUTC => crate::uart::putc(frame.x[0] as u8),
         // 93: exit(code) — el número de Linux, desde ya.
-        93 => {
+        sys::EXIT => {
             println!(
                 "[kernel] agente {} termina con código {}",
                 crate::task::current_id(),
@@ -135,9 +148,10 @@ fn syscall(frame: &mut TrapFrame) {
 fn handle_irq() {
     // El GIC nos dice quién interrumpe; ack y eoi son parte del contrato.
     while let Some(irq) = gic::ack() {
-        match irq {
-            n if n == timer::IRQ.load(core::sync::atomic::Ordering::Relaxed) => timer::handle(),
-            other => println!("[kernel] IRQ {} sin dueño", other),
+        if irq == timer::IRQ.load(core::sync::atomic::Ordering::Relaxed) {
+            timer::handle();
+        } else if !crate::ipc::deliver_irq(irq) {
+            println!("[kernel] IRQ {} sin dueño", irq);
         }
         gic::eoi(irq);
     }

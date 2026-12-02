@@ -12,6 +12,7 @@ pub mod aspace;
 pub mod cpu;
 pub mod gic;
 pub mod heap;
+pub mod ipc;
 pub mod sync;
 pub mod task;
 pub mod timer;
@@ -123,11 +124,13 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
         );
     }
 
-    // Los primeros habitantes: dos agentes de demostración en EL0.
+    // Los primeros conversadores: ping y pong, a mensajes.
     task::init_idle();
-    let a = task::spawn_demo(b'A');
-    let b = task::spawn_demo(b'B');
-    println!("[kernel] agentes {} y {} creados; cediendo la CPU...", a, b);
+    let (ping, pong) = task::spawn_pingpong();
+    println!(
+        "[kernel] agentes ping={} y pong={} creados; un punto = 16384 ida-y-vueltas",
+        ping, pong
+    );
     println!();
 
     task::idle_loop()

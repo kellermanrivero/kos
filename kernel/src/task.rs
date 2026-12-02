@@ -36,6 +36,10 @@ pub struct Context {
 pub enum State {
     Ready,
     Running,
+    /// Esperando un mensaje (con este filtro: ANY o un AgentId).
+    RecvBlocked(u64),
+    /// Esperando sitio en el buzón de este destinatario.
+    SendBlocked(AgentId),
     Dead,
 }
 
@@ -44,6 +48,9 @@ pub struct Agent {
     pub state: State,
     pub ctx: Context,
     pub aspace: Option<AddrSpace>,
+    /// El buzón: cola acotada de mensajes + bits de notificación del kernel.
+    pub mbox: alloc::collections::VecDeque<kos_abi::Message>,
+    pub notif: u64,
     /// VA (kernel) de la base de la pila de kernel, para liberarla un día.
     kstack_pa: u64,
 }
@@ -61,7 +68,7 @@ static mut CURRENT: AgentId = 0;
 /// ¿El timer pidió replanificar?
 pub static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
 
-fn agents() -> &'static mut [Option<Box<Agent>>; MAX_AGENTS] {
+pub(crate) fn agents() -> &'static mut [Option<Box<Agent>>; MAX_AGENTS] {
     // SAFETY: single-core + IRQs enmascaradas en todos los llamadores.
     unsafe { &mut *core::ptr::addr_of_mut!(AGENTS) }
 }
@@ -77,6 +84,8 @@ pub fn init_idle() {
         state: State::Running,
         ctx: Context::default(),
         aspace: None,
+        mbox: alloc::collections::VecDeque::new(),
+        notif: 0,
         kstack_pa: 0,
     }));
 }
@@ -117,6 +126,8 @@ pub fn spawn(aspace: AddrSpace, entry: u64, user_sp: u64, x0: u64, x8: u64) -> A
         state: State::Ready,
         ctx,
         aspace: Some(aspace),
+        mbox: alloc::collections::VecDeque::new(),
+        notif: 0,
         kstack_pa,
     }));
     slot
@@ -130,10 +141,14 @@ pub fn schedule() {
         let table = agents();
         let cur = unsafe { CURRENT };
 
-        // Buscar el siguiente listo, empezando tras el actual.
+        // Buscar el siguiente listo, empezando tras el actual. El idle
+        // (slot 0) no compite: es solo el plan B cuando no hay nadie.
         let mut next = None;
         for off in 1..=MAX_AGENTS {
             let cand = (cur + off) % MAX_AGENTS;
+            if cand == 0 {
+                continue;
+            }
             if let Some(a) = table[cand].as_ref() {
                 if a.state == State::Ready {
                     next = Some(cand);
@@ -141,7 +156,22 @@ pub fn schedule() {
                 }
             }
         }
-        let Some(next) = next else { return }; // nadie más: seguimos
+        let next = match next {
+            Some(n) => n,
+            None => {
+                let cur_runnable = matches!(
+                    table[cur].as_ref().map(|a| a.state),
+                    Some(State::Running) | Some(State::Ready)
+                );
+                if cur_runnable {
+                    return; // nadie más: seguimos nosotros
+                }
+                if cur == 0 {
+                    return; // el idle no puede cederse a sí mismo
+                }
+                0 // todos duermen: que entre el idle
+            }
+        };
 
         // El que sale: si corría, vuelve a la cola de listos.
         let prev_ptr: *mut Context = {
@@ -211,7 +241,45 @@ pub fn idle_loop() -> ! {
     }
 }
 
+/// Demo del capítulo 6: una pareja ping-pong a mensajes.
+/// `pong` responde a quien sea; `ping` (x0 = id de pong) cuenta vueltas
+/// e imprime un punto cada 16384 ida-y-vueltas.
+pub fn spawn_pingpong() -> (AgentId, AgentId) {
+    extern "C" {
+        static user_pong_start: u8;
+        static user_pong_end: u8;
+        static user_ping_start: u8;
+        static user_ping_end: u8;
+    }
+    let pong_code = unsafe {
+        let s = &user_pong_start as *const _ as usize;
+        core::slice::from_raw_parts(s as *const u8, &user_pong_end as *const _ as usize - s)
+    };
+    let ping_code = unsafe {
+        let s = &user_ping_start as *const _ as usize;
+        core::slice::from_raw_parts(s as *const u8, &user_ping_end as *const _ as usize - s)
+    };
+
+    const CODE_VA: u64 = 0x40_0000;
+    const STACK_TOP: u64 = 0x8000_0000;
+
+    let mut asp = AddrSpace::new();
+    asp.alloc_map(CODE_VA, pong_code.len() as u64, Perms::UserCode);
+    asp.write(CODE_VA, pong_code);
+    asp.alloc_map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Perms::UserData);
+    let pong = spawn(asp, CODE_VA, STACK_TOP, 0, 0);
+
+    let mut asp = AddrSpace::new();
+    asp.alloc_map(CODE_VA, ping_code.len() as u64, Perms::UserCode);
+    asp.write(CODE_VA, ping_code);
+    asp.alloc_map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Perms::UserData);
+    let ping = spawn(asp, CODE_VA, STACK_TOP, pong as u64, 0);
+
+    (ping, pong)
+}
+
 /// Demo del capítulo 5: dos agentes en EL0 que hacen SVC en bucle.
+#[allow(dead_code)]
 pub fn spawn_demo(letter: u8) -> AgentId {
     // El programa de usuario, escrito a mano en ensamblador más abajo.
     extern "C" {
@@ -250,5 +318,53 @@ user_demo_start:
     b.ne    2b
     b       1b
 user_demo_end:
+
+// ---- pong: recibir, data[0] += 1, responder al remitente ----------------
+// Layout de Message: from u32 @0, tag u32 @4, corr u64 @8, data[6] @16.
+.global user_pong_start, user_pong_end
+user_pong_start:
+    sub     sp, sp, #64
+    mov     x21, sp                 // buffer del mensaje
+1:
+    movn    x0, #0                  // filtro: ANY
+    mov     x1, x21
+    movz    x8, #0x1002             // RECEIVE
+    svc     #0
+    mov     x19, x0                 // el remitente
+    ldr     x2, [x21, #16]
+    add     x2, x2, #1
+    str     x2, [x21, #16]
+    mov     x0, x19
+    mov     x1, x21
+    movz    x8, #0x1001             // SEND (respuesta)
+    svc     #0
+    b       1b
+user_pong_end:
+
+// ---- ping: enviar n, esperar n+1, punto cada 16384 vueltas --------------
+.global user_ping_start, user_ping_end
+user_ping_start:
+    mov     x19, x0                 // id de pong (lo puso el kernel en x0)
+    sub     sp, sp, #64
+    mov     x21, sp
+    mov     x20, #0                 // contador
+1:
+    str     x20, [x21, #16]
+    mov     x0, x19
+    mov     x1, x21
+    movz    x8, #0x1001             // SEND
+    svc     #0
+    movn    x0, #0                  // ANY (solo pong nos escribe)
+    mov     x1, x21
+    movz    x8, #0x1002             // RECEIVE
+    svc     #0
+    ldr     x20, [x21, #16]
+    and     x2, x20, #0x3fff
+    cbnz    x2, 1b
+    mov     x0, #'.'                // 16384 ida-y-vueltas más
+    movz    x8, #1000               // DEBUG_PUTC
+    svc     #0
+    b       1b
+user_ping_end:
 "#
 );

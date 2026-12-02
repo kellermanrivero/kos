@@ -1,0 +1,178 @@
+//! El corazón del microkernel: paso de mensajes entre agentes.
+//!
+//! Semántica (estilo Erlang, adaptada a un kernel):
+//!   - `send` es ASÍNCRONO: copia el mensaje (64 B) al buzón del destino y
+//!     sigue. Solo bloquea si el buzón está lleno (backpressure).
+//!   - `receive` BLOQUEA hasta que haya algo. Admite filtro por remitente.
+//!   - Las notificaciones del kernel (IRQs) no se encolan: son bits que se
+//!     funden con OR y se entregan ANTES que cualquier mensaje, como un
+//!     Message sintético con from=FROM_KERNEL.
+//!
+//! Convención de concurrencia: como task.rs — un core, IRQs enmascaradas
+//! (estamos siempre en contexto de syscall/trap).
+
+use crate::task::{self, agents, AgentId, State};
+use crate::{gic, println};
+use kos_abi::{Message, ANY, EINVAL, ESRCH, FROM_KERNEL, TAG_NOTIFY};
+
+/// Capacidad del buzón: con 32 mensajes pendientes, el remitente espera.
+pub const MBOX_CAP: usize = 32;
+
+/// Quién atiende cada línea de interrupción.
+static mut IRQ_OWNERS: [Option<AgentId>; 128] = [None; 128];
+
+fn irq_owners() -> &'static mut [Option<AgentId>; 128] {
+    // SAFETY: misma convención single-core/IRQs-off del módulo.
+    unsafe { &mut *core::ptr::addr_of_mut!(IRQ_OWNERS) }
+}
+
+/// Lee un Message del espacio del agente actual.
+fn msg_from_user(va: u64) -> Option<Message> {
+    let cur = task::current_id();
+    let mut bytes = [0u8; 64];
+    let ok = agents()[cur].as_mut()?.aspace.as_mut()?.read(va, &mut bytes);
+    // SAFETY: Message es repr(C), 64 bytes exactos, sin invariantes.
+    ok.then(|| unsafe { core::mem::transmute::<[u8; 64], Message>(bytes) })
+}
+
+/// Escribe un Message en el espacio del agente actual.
+fn msg_to_user(va: u64, msg: &Message) {
+    let cur = task::current_id();
+    let bytes: [u8; 64] = unsafe { core::mem::transmute(*msg) };
+    if let Some(a) = agents()[cur].as_mut() {
+        if let Some(asp) = a.aspace.as_mut() {
+            asp.write(va, &bytes);
+        }
+    }
+}
+
+/// ¿El filtro de un receptor acepta a este remitente?
+fn filter_accepts(filter: u64, from: u32) -> bool {
+    filter == ANY || filter == from as u64
+}
+
+/// send(dst, &msg): encolar; bloquear solo con el buzón lleno.
+pub fn sys_send(dst: AgentId, msg_va: u64) -> i64 {
+    let Some(mut msg) = msg_from_user(msg_va) else { return EINVAL };
+    let src = task::current_id();
+    msg.from = src as u32; // el kernel firma el remitente: no se falsifica
+
+    loop {
+        {
+            let table = agents();
+            let alive = matches!(
+                table.get(dst).and_then(|a| a.as_ref()),
+                Some(a) if a.state != State::Dead
+            );
+            if !alive {
+                return ESRCH;
+            }
+            let pushed = {
+                let dst_agent = table[dst].as_mut().unwrap();
+                if dst_agent.mbox.len() < MBOX_CAP {
+                    dst_agent.mbox.push_back(msg);
+                    // Si el destino dormía esperando algo así, despiértalo.
+                    if let State::RecvBlocked(filter) = dst_agent.state {
+                        if filter_accepts(filter, msg.from) {
+                            dst_agent.state = State::Ready;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if pushed {
+                return 0;
+            }
+            // Buzón lleno: a dormir hasta que el destino consuma.
+            table[src].as_mut().unwrap().state = State::SendBlocked(dst);
+        }
+        task::schedule();
+    }
+}
+
+/// receive(filtro, &mut buf): notificaciones primero, luego mensajes.
+pub fn sys_receive(filter: u64, buf_va: u64) -> i64 {
+    let me = task::current_id();
+    loop {
+        let got: Option<Message> = {
+            let table = agents();
+            let (msg, took_from_queue) = {
+                let a = table[me].as_mut().unwrap();
+                if a.notif != 0 && filter_accepts(filter, FROM_KERNEL) {
+                    let bits = core::mem::take(&mut a.notif);
+                    let mut m = Message::new(TAG_NOTIFY);
+                    m.from = FROM_KERNEL;
+                    m.data[0] = bits;
+                    (Some(m), false)
+                } else if let Some(idx) =
+                    a.mbox.iter().position(|m| filter_accepts(filter, m.from))
+                {
+                    (a.mbox.remove(idx), true)
+                } else {
+                    a.state = State::RecvBlocked(filter);
+                    (None, false)
+                }
+            };
+            if took_from_queue {
+                // Hay sitio nuevo en mi buzón: despertar a quien esperaba.
+                for other in table.iter_mut().flatten() {
+                    if other.state == State::SendBlocked(me) {
+                        other.state = State::Ready;
+                    }
+                }
+            }
+            msg
+        };
+
+        match got {
+            Some(m) => {
+                msg_to_user(buf_va, &m);
+                return m.from as i64;
+            }
+            None => task::schedule(),
+        }
+    }
+}
+
+/// irq_subscribe(irq): esta línea será una notificación para el llamador.
+pub fn sys_irq_subscribe(irq: u64) -> i64 {
+    if irq >= 128 {
+        return EINVAL;
+    }
+    irq_owners()[irq as usize] = Some(task::current_id());
+    gic::enable(irq as u32);
+    0
+}
+
+/// irq_ack(irq): el driver terminó con el dispositivo; reabrir la línea.
+pub fn sys_irq_ack(irq: u64) -> i64 {
+    if irq >= 128 || irq_owners()[irq as usize] != Some(task::current_id()) {
+        return EINVAL;
+    }
+    gic::enable(irq as u32);
+    0
+}
+
+/// Llamado por el handler de IRQ del kernel: convertir hardware en mensaje.
+pub fn deliver_irq(irq: u32) -> bool {
+    let Some(owner) = irq_owners()[irq as usize] else { return false };
+    // Enmascarar hasta que el driver haga ack: si es level-triggered,
+    // volvería a disparar en bucle antes de que el agente llegue a correr.
+    gic::disable(irq);
+    let table = agents();
+    if let Some(a) = table[owner].as_mut() {
+        if a.state == State::Dead {
+            println!("[kernel] IRQ {} para un agente muerto", irq);
+            return true;
+        }
+        a.notif |= 1 << (irq % 64);
+        if let State::RecvBlocked(filter) = a.state {
+            if filter_accepts(filter, FROM_KERNEL) {
+                a.state = State::Ready;
+            }
+        }
+    }
+    true
+}

@@ -8,3 +8,4 @@
 - [Excepciones e interrupciones](cap03-excepciones-e-interrupciones.md)
 - [Memoria virtual](cap04-memoria-virtual.md)
 - [Agentes](cap05-agentes.md)
+- [El paso de mensajes](cap06-el-paso-de-mensajes.md)

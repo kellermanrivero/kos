@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "kernel"
 version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]
+
+[[package]]
+name = "kos-abi"
+version = "0.1.0"
