@@ -1,0 +1,63 @@
+# Epílogo
+
+Haz el viaje completo una vez más, con el dedo sobre el mapa:
+
+`make run` → QEMU carga una imagen con cabecera Linux (cap. 1) → el
+kernel lee el Device Tree (2), enciende GIC y timer (3), levanta el MMU y
+se muda a la mitad alta (4) → nacen los agentes (5) y sus mailboxes (6) →
+el boot image puebla el sistema: PEA, VFS, tty, ramfs, silo, blk, ext2
+(7–10) → init lanza el shell (9) → tecleas `cat /disk/README` y cinco
+dominios de protección conversan para traerte 130 bytes de un disco
+VirtIO (10). Y si un actor se estrella, un supervisor lo reencarna (11).
+
+Un microkernel de agentes, en Rust, con un POSIX de incógnito encima. El
+repositorio y este libro son la misma cosa; el `git log` es el índice.
+
+## Lo que K OS es
+
+- **Un kernel pequeño de verdad**: planificador, dominios, mailboxes,
+  IRQ-como-mensaje, el puente POSIX. Todo lo demás — archivos, discos,
+  consola, procesos, supervisión — es espacio de usuario reiniciable.
+- **Una demostración de la tesis de los actores**: cada pieza del sistema
+  es un bucle `receive → actualizar estado → responder`. El `from`
+  firmado por el kernel es toda la seguridad que el VFS necesita.
+- **Un sistema honesto**: cada atajo está confesado en su capítulo, y
+  casi todos los remedios son ejercicios de espacio de usuario.
+
+## La lista honesta de lo que falta
+
+En orden aproximado de "cuánto aprenderías haciéndolo":
+
+1. **Copy-on-write en fork** — bits de permisos + el page fault del
+   cap. 3. El clásico entre los clásicos.
+2. **Pipes y herencia de descriptores** — el VFS ya tiene la tabla; falta
+   que fork la copie y un nodo tubería. Con eso, `ls | cat` y las
+   redirecciones.
+3. **Señales** — los stubs del cap. 9 esperan ser de verdad; SIGINT desde
+   el tty (Ctrl-C) es el primer premio.
+4. **Transferencia masiva de datos** — sustituir los trozos de 32 bytes
+   por páginas compartidas otorgadas (grants a la MINIX): el `cat` de un
+   megabyte lo agradecerá. Después, un caché de bloques en ext2, y la
+   escritura.
+5. **cwd y `cd`** — un pequeño estado por dueño en el VFS.
+6. **virtio-net** — el driver es primo hermano del blk; encima, UDP.
+7. **SMP** — despertar los otros cores (`sev`), un lock de verdad en el
+   planificador, y el modelo de actores demostrando por qué escala.
+8. **El silo adulto** — links, monitores, estrategias de supervisión,
+   persistencia de actores vía VFS: Orleans de juguete a Orleans de
+   verdad. Y la pregunta de investigación del proyecto: ¿puede un *driver*
+   ser un actor ligero supervisado?
+
+## Las cicatrices, coleccionadas
+
+Si solo te llevas una página del libro, que sea esta: los accesos
+desalineados con el MMU apagado (2), las entradas de la tabla de vectores
+que no caben en 128 bytes (3), el idle que se colaba en el round-robin y
+hundió el IPC a 100 mensajes/s (6), los segmentos ELF que comparten
+página (7), el `.bss` que cayó en una página ejecutable (8), el TLB que
+recuerda el programa anterior tras exec (9), el dispositivo virtio
+escondido en el último slot con su offset dentro de página (10), y los
+contadores que pisaron la carga útil del mensaje (11). Ningún manual los
+cuenta; todos los sistemas reales los tienen.
+
+Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

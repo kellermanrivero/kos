@@ -79,6 +79,7 @@ pub mod agents {
     pub const RAMFS: u32 = 4; // sistema de archivos del initramfs
     pub const BLK: u32 = 5; // driver de disco virtio-blk
     pub const EXT2: u32 = 6; // sistema de archivos del disco
+    pub const SILO: u32 = 7; // runtime de agentes ligeros
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -130,6 +131,18 @@ pub mod tag {
     pub const BLK_READ: u32 = 0x40;
     /// data[0]=0 ok / -errno; bytes inline.
     pub const BLK_READ_R: u32 = 0x41;
+
+    // --- El silo (runtime de agentes ligeros) -----------------------------
+    /// Invocar al actor `nombre` (bytes inline): data[0] = argumento.
+    /// Si no existe, el silo lo ACTIVA (actores virtuales a la Orleans).
+    pub const SILO_CALL: u32 = 0x50;
+    /// data[0] = resultado; data[1] = 1 si el actor acaba de ser
+    /// reiniciado por el supervisor (tu llamada lo mató y renació).
+    pub const SILO_CALL_R: u32 = 0x51;
+    /// Censo: data[0] = índice n. → nombre inline (len 0 = no hay más),
+    /// data[0] = (reinicios << 32) | mensajes procesados.
+    pub const SILO_LIST: u32 = 0x52;
+    pub const SILO_LIST_R: u32 = 0x53;
 
     // --- VFS ⇄ sistemas de archivos (ramfs, ext2) -------------------------
     /// Resolver ruta (bytes inline) → data[0]=id de nodo o -errno,

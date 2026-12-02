@@ -22,6 +22,7 @@ const MANIFEST: &[(&str, usize)] = &[
     ("boot/vfs", kos_abi::agents::VFS as usize),
     ("boot/tty", kos_abi::agents::TTY as usize),
     ("boot/ramfs", kos_abi::agents::RAMFS as usize),
+    ("boot/silo", kos_abi::agents::SILO as usize),
     ("boot/blk", kos_abi::agents::BLK as usize),
     ("boot/ext2", kos_abi::agents::EXT2 as usize),
 ];

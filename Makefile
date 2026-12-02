@@ -7,7 +7,7 @@ INITRAMFS:= target/initramfs.cpio
 DISK     := target/disk.img
 MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)
 OBJCOPY  := aarch64-none-elf-objcopy
-AGENTS   := pea vfs tty ramfs blk ext2
+AGENTS   := pea vfs tty ramfs blk ext2 silo
 
 .PHONY: all build agents userland initramfs run gdb test clippy book serve-book clean
 
