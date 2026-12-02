@@ -1,0 +1,19 @@
+# Userland POSIX de K OS: binarios musl estáticos.
+CC      := aarch64-unknown-linux-musl-gcc
+CFLAGS  := -static -no-pie -Os -Wall
+OUT     := build
+
+PROGS   := hello
+
+all: $(PROGS:%=$(OUT)/%)
+
+$(OUT)/%: %.c | $(OUT)
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(OUT):
+	mkdir -p $(OUT)
+
+clean:
+	rm -rf $(OUT)
+
+.PHONY: all clean

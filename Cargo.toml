@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "kos-abi"]
+members = ["kernel", "kos-abi", "agents/tty", "agents/vfs", "agents/pea"]
 
 [workspace.package]
 edition = "2021"

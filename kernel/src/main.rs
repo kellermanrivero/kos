@@ -8,7 +8,9 @@ extern crate alloc;
 #[macro_use]
 pub mod uart;
 
+pub mod abi;
 pub mod aspace;
+pub mod bootimg;
 pub mod cpu;
 pub mod gic;
 pub mod heap;
@@ -124,13 +126,23 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
         );
     }
 
-    // Los primeros conversadores: ping y pong, a mensajes.
+    // La sociedad de agentes: los del boot image, y el primer programa
+    // POSIX que les hablará sin saberlo.
     task::init_idle();
-    let (ping, pong) = task::spawn_pingpong();
-    println!(
-        "[kernel] agentes ping={} y pong={} creados; un punto = 16384 ida-y-vueltas",
-        ping, pong
-    );
+    match bootimg::initrd_slice(hw.initrd) {
+        Some(initrd) => {
+            bootimg::load_boot_agents(initrd, hw.uart_base);
+            match bootimg::spawn_posix(initrd, "bin/hello", &["/bin/hello"]) {
+                Some(id) => println!("[kernel] /bin/hello cargado como agente {}", id),
+                None => println!("[kernel] (sin bin/hello en el initramfs)"),
+            }
+        }
+        None => {
+            println!("[kernel] sin initramfs: arrancando la demo ping-pong");
+            let (ping, pong) = task::spawn_pingpong();
+            println!("[kernel] ping={} pong={}; un punto = 16384 ida-y-vueltas", ping, pong);
+        }
+    }
     println!();
 
     task::idle_loop()

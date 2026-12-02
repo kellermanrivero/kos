@@ -12,3 +12,24 @@ dependencies = [
 [[package]]
 name = "kos-abi"
 version = "0.1.0"
+
+[[package]]
+name = "pea"
+version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]
+
+[[package]]
+name = "tty"
+version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]
+
+[[package]]
+name = "vfs"
+version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]

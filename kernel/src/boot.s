@@ -70,6 +70,12 @@ _start:
 .endm
 
 .Lel1:
+    // FP/SIMD accesible desde EL0/EL1 (CPACR.FPEN = 0b11): musl usa NEON
+    // en memcpy desde la primera instrucción. El kernel sigue siendo
+    // softfloat; el estado FP se salva solo al cambiar de agente.
+    mov     x1, #(3 << 20)
+    msr     cpacr_el1, x1
+
     // --- Limpiar .bss (incluye las tablas de páginas de arranque) --------
     phys_addr x1, __bss_start
     phys_addr x2, __bss_end

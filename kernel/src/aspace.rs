@@ -32,22 +32,20 @@ pub enum Perms {
     UserData,
     /// Solo lectura para EL0 (p. ej. el initramfs compartido).
     UserRo,
+    /// Registros MMIO para un driver (memoria Device, nunca ejecutable).
+    UserDevice,
 }
 
 impl Perms {
     fn bits(self) -> u64 {
-        let base = PTE_VALID
-            | PTE_PAGE
-            | PTE_ATTR_NORMAL
-            | PTE_AP_EL0
-            | PTE_SH_INNER
-            | PTE_AF
-            | PTE_NG
-            | PTE_PXN;
+        let base = PTE_VALID | PTE_PAGE | PTE_AP_EL0 | PTE_AF | PTE_NG | PTE_PXN;
+        let normal = base | PTE_ATTR_NORMAL | PTE_SH_INNER;
         match self {
-            Perms::UserCode => base | PTE_AP_RO, // X viene de UXN=0
-            Perms::UserData => base | PTE_UXN,
-            Perms::UserRo => base | PTE_AP_RO | PTE_UXN,
+            Perms::UserCode => normal | PTE_AP_RO, // X viene de UXN=0
+            Perms::UserData => normal | PTE_UXN,
+            Perms::UserRo => normal | PTE_AP_RO | PTE_UXN,
+            // AttrIdx 0 = Device-nGnRnE (sin PTE_ATTR_NORMAL ni shareability).
+            Perms::UserDevice => base | PTE_UXN,
         }
     }
 }

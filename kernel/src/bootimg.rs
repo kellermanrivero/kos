@@ -1,0 +1,120 @@
+//! El boot image: cómo nacen los agentes del sistema.
+//!
+//! El initramfs (un cpio que QEMU deja en RAM y anuncia en /chosen) trae
+//! los binarios de los agentes bajo boot/. El kernel sabe el mínimo
+//! imprescindible: parsear el cpio, cargar ELFs y crear agentes en sus
+//! slots bien conocidos. Qué *significan* esos archivos ya es asunto del
+//! espacio de usuario.
+
+use crate::aspace::{AddrSpace, Perms};
+use crate::{println, task};
+use kernel::elf::{Elf, PF_W, PF_X};
+use kernel::mm::{pa_to_va, PAGE_SIZE};
+use kernel::{cpio, ustack};
+
+/// Dónde ponemos la pila de cada agente/programa (crece hacia abajo).
+pub const STACK_TOP: u64 = 0x8000_0000;
+const STACK_PAGES: u64 = 16; // 64 KB
+
+/// El manifiesto: qué agente va en qué slot, y de qué archivo sale.
+const MANIFEST: &[(&str, usize)] = &[
+    ("boot/pea", kos_abi::agents::PEA as usize),
+    ("boot/vfs", kos_abi::agents::VFS as usize),
+    ("boot/tty", kos_abi::agents::TTY as usize),
+];
+
+/// Construye un AddrSpace con los segmentos de un ELF + una pila.
+/// Devuelve (aspace, entry, fin_de_imagen) o None si el ELF está mal.
+///
+/// Dos segmentos pueden compartir página (el .text RX y el .rodata R de
+/// un binario pequeño suelen hacerlo): mapear por segmento pisaría la
+/// página dos veces. Por eso primero se calcula la UNIÓN de permisos de
+/// cada página, se mapea una sola vez, y después se vuelcan los datos.
+fn build_image(elf_bytes: &[u8]) -> Option<(AddrSpace, u64, u64)> {
+    use alloc::collections::BTreeMap;
+
+    let elf = Elf::parse(elf_bytes).ok()?;
+    let mut asp = AddrSpace::new();
+    let mut image_end = 0u64;
+
+    let mut pages: BTreeMap<u64, u32> = BTreeMap::new();
+    for seg in elf.load_segments() {
+        if seg.memsz == 0 {
+            continue;
+        }
+        let start = seg.vaddr & !(PAGE_SIZE - 1);
+        let end = (seg.vaddr + seg.memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let mut p = start;
+        while p < end {
+            *pages.entry(p).or_insert(0) |= seg.flags;
+            p += PAGE_SIZE;
+        }
+        image_end = image_end.max(seg.vaddr + seg.memsz);
+    }
+
+    for (&page, &flags) in &pages {
+        let perms = if flags & PF_X != 0 {
+            assert!(flags & PF_W == 0, "segmento W+X: no en esta casa");
+            Perms::UserCode
+        } else if flags & PF_W != 0 {
+            Perms::UserData
+        } else {
+            Perms::UserRo
+        };
+        asp.alloc_map(page, PAGE_SIZE, perms);
+    }
+
+    for seg in elf.load_segments() {
+        asp.write(seg.vaddr, elf.segment_data(&seg)?);
+    }
+
+    asp.alloc_map(STACK_TOP - STACK_PAGES * PAGE_SIZE, STACK_PAGES * PAGE_SIZE, Perms::UserData);
+    Some((asp, elf.entry, image_end))
+}
+
+/// Carga y arranca los agentes del sistema del manifiesto.
+/// `extra_x0` se entrega al tty (la física de la UART, del DTB).
+pub fn load_boot_agents(initrd: &[u8], uart_pa: u64) {
+    for &(path, slot) in MANIFEST {
+        let Some(entry) = cpio::find(initrd, path) else {
+            panic!("boot image sin {path}");
+        };
+        let (asp, entry_va, _) =
+            build_image(entry.data).unwrap_or_else(|| panic!("{path}: ELF inválido"));
+        let x0 = if slot == kos_abi::agents::TTY as usize { uart_pa } else { 0 };
+        task::spawn_at(slot, asp, entry_va, STACK_TOP, x0, 0, true);
+        println!("[kernel] agente {} cargado de {} ({} bytes)", slot, path, entry.data.len());
+    }
+}
+
+/// Carga un binario POSIX (musl estático) con su pila argc/argv/auxv.
+pub fn spawn_posix(initrd: &[u8], path: &str, args: &[&str]) -> Option<task::AgentId> {
+    let file = cpio::find(initrd, path)?;
+    let (mut asp, entry, image_end) = build_image(file.data)?;
+
+    // La pila inicial que musl espera, con bytes "aleatorios" del timer.
+    let seed = crate::cpu::read_sysreg!(cntpct_el0);
+    let mut random = [0u8; 16];
+    random[..8].copy_from_slice(&seed.to_le_bytes());
+    random[8..].copy_from_slice(&(seed ^ 0xa5a5_a5a5_5a5a_5a5a).to_le_bytes());
+    let (stack_img, sp) = ustack::build(args, &["TERM=vt100"], &random, STACK_TOP);
+    asp.write(sp, &stack_img);
+
+    let id = task::spawn(asp, entry, sp, 0, 0);
+    // El heap POSIX (brk) empieza donde acaba la imagen, a página.
+    let table = task::agents();
+    table[id].as_mut().unwrap().brk = (image_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    Some(id)
+}
+
+/// El initramfs según /chosen, visto por el mapa lineal del kernel.
+pub fn initrd_slice(initrd: Option<(u64, u64)>) -> Option<&'static [u8]> {
+    let (start, end) = initrd?;
+    if end <= start {
+        return None;
+    }
+    // SAFETY: rango físico válido anunciado por QEMU; reservado en frames.
+    Some(unsafe {
+        core::slice::from_raw_parts(pa_to_va(start) as *const u8, (end - start) as usize)
+    })
+}

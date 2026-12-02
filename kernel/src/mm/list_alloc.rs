@@ -133,9 +133,18 @@ impl ListAlloc {
             let next = c.as_ref().next;
 
             // Dónde caería la asignación, alineada, dentro de la región.
-            let alloc_start = (region + align - 1) & !(align - 1);
-            let head_gap = alloc_start - region;
+            let mut alloc_start = (region + align - 1) & !(align - 1);
+            let mut head_gap = alloc_start - region;
             let (min_size, _) = min_block();
+
+            // Un hueco delantero demasiado pequeño para ser nodo no
+            // descarta la región: se empuja la asignación hasta que el
+            // hueco pueda describirse a sí mismo.
+            if head_gap > 0 && head_gap < min_size {
+                let bump = (min_size - head_gap).div_ceil(align) * align;
+                alloc_start += bump;
+                head_gap += bump;
+            }
 
             // El hueco delantero, si existe, debe poder seguir siendo nodo.
             let usable = (head_gap == 0 || head_gap >= min_size)
@@ -211,6 +220,20 @@ mod tests {
             a.dealloc(p2, l);
         }
         assert_eq!(a.free_bytes(), total, "la fusión debe dejar un único hueco");
+    }
+
+    #[test]
+    fn aligned_alloc_from_offset_region() {
+        // Regresión del arranque real: tras una asignación de 24 bytes la
+        // región libre queda en offset ≡ 8 (mod 16); pedir align=16 dejaba
+        // un hueco delantero de 8 bytes — demasiado pequeño para ser nodo —
+        // y el allocator rechazaba la región entera.
+        let (mut a, _keep) = arena(4096);
+        let l24 = Layout::from_size_align(24, 8).unwrap();
+        let _ = unsafe { a.alloc(l24) }.unwrap();
+        let l16 = Layout::from_size_align(528, 16).unwrap();
+        let p = unsafe { a.alloc(l16) }.expect("debe caber empujando el inicio");
+        assert_eq!(p.as_ptr() as usize % 16, 0);
     }
 
     #[test]

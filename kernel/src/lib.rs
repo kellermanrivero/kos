@@ -4,6 +4,11 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
+pub mod cpio;
+pub mod elf;
 pub mod fdt;
 pub mod hw;
 pub mod mm;
+pub mod ustack;

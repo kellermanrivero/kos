@@ -51,13 +51,35 @@ pub struct Agent {
     /// El buzón: cola acotada de mensajes + bits de notificación del kernel.
     pub mbox: alloc::collections::VecDeque<kos_abi::Message>,
     pub notif: u64,
+    /// ¿Agente del boot image? (puede map_phys y otras llamadas delicadas)
+    pub privileged: bool,
+    /// Fin actual del heap POSIX (brk); 0 si no aplica.
+    pub brk: u64,
+    /// Estado FP/SIMD de EL0 (q0-q31 + fpsr/fpcr): el kernel es softfloat,
+    /// así que solo se salva/restaura al cambiar de agente.
+    pub fp: Box<FpState>,
     /// VA (kernel) de la base de la pila de kernel, para liberarla un día.
     kstack_pa: u64,
+}
+
+#[repr(C, align(16))]
+pub struct FpState {
+    pub q: [u128; 32],
+    pub fpsr: u64,
+    pub fpcr: u64,
+}
+
+impl FpState {
+    fn zeroed() -> Box<FpState> {
+        Box::new(FpState { q: [0; 32], fpsr: 0, fpcr: 0 })
+    }
 }
 
 extern "C" {
     fn cpu_switch_to(prev: *mut Context, next: *const Context);
     fn ret_to_user();
+    fn fp_save(state: *mut FpState);
+    fn fp_restore(state: *const FpState);
 }
 
 /// La tabla de agentes. Slot 0 es el "idle": el contexto de arranque.
@@ -86,6 +108,9 @@ pub fn init_idle() {
         aspace: None,
         mbox: alloc::collections::VecDeque::new(),
         notif: 0,
+        privileged: true,
+        brk: 0,
+        fp: FpState::zeroed(),
         kstack_pa: 0,
     }));
 }
@@ -98,6 +123,21 @@ pub fn spawn(aspace: AddrSpace, entry: u64, user_sp: u64, x0: u64, x8: u64) -> A
         .iter()
         .position(|a| a.is_none())
         .expect("tabla de agentes llena");
+    spawn_at(slot, aspace, entry, user_sp, x0, x8, false)
+}
+
+/// Como spawn, pero en un slot concreto (las identidades bien conocidas
+/// del boot image) y con el nivel de privilegio elegido.
+pub fn spawn_at(
+    slot: AgentId,
+    aspace: AddrSpace,
+    entry: u64,
+    user_sp: u64,
+    x0: u64,
+    x8: u64,
+    privileged: bool,
+) -> AgentId {
+    assert!(agents()[slot].is_none(), "slot {slot} ya ocupado");
 
     // Pila de kernel con un TrapFrame fabricado en la cima.
     let kstack_pa =
@@ -128,6 +168,9 @@ pub fn spawn(aspace: AddrSpace, entry: u64, user_sp: u64, x0: u64, x8: u64) -> A
         aspace: Some(aspace),
         mbox: alloc::collections::VecDeque::new(),
         notif: 0,
+        privileged,
+        brk: 0,
+        fp: FpState::zeroed(),
         kstack_pa,
     }));
     slot
@@ -137,7 +180,7 @@ pub fn spawn(aspace: AddrSpace, entry: u64, user_sp: u64, x0: u64, x8: u64) -> A
 /// Debe llamarse con IRQs enmascaradas; al volver (cuando alguien nos
 /// re-planifique) seguimos con ellas igual que estaban.
 pub fn schedule() {
-    let (prev_ptr, next_ptr) = {
+    let (prev_ptr, next_ptr, prev_fp, next_fp) = {
         let table = agents();
         let cur = unsafe { CURRENT };
 
@@ -174,16 +217,16 @@ pub fn schedule() {
         };
 
         // El que sale: si corría, vuelve a la cola de listos.
-        let prev_ptr: *mut Context = {
+        let (prev_ptr, prev_fp): (*mut Context, *mut FpState) = {
             let prev = table[cur].as_mut().unwrap();
             if prev.state == State::Running {
                 prev.state = State::Ready;
             }
-            &mut prev.ctx as *mut Context
+            (&mut prev.ctx as *mut Context, &mut *prev.fp as *mut FpState)
         };
 
         // El que entra: estado, TTBR0 (con su ASID) y contexto.
-        let next_ptr: *const Context = {
+        let (next_ptr, next_fp): (*const Context, *const FpState) = {
             let next_agent = table[next].as_mut().unwrap();
             next_agent.state = State::Running;
             if let Some(asp) = next_agent.aspace.as_ref() {
@@ -192,14 +235,20 @@ pub fn schedule() {
                 crate::cpu::write_sysreg!(ttbr0_el1, ttbr0);
                 cpu::isb();
             }
-            &next_agent.ctx as *const Context
+            (&next_agent.ctx as *const Context, &*next_agent.fp as *const FpState)
         };
 
         unsafe { CURRENT = next };
-        (prev_ptr, next_ptr)
+        (prev_ptr, next_ptr, prev_fp, next_fp)
     };
 
-    unsafe { cpu_switch_to(prev_ptr, next_ptr) };
+    // El kernel es softfloat: los registros q pertenecen por completo al
+    // EL0 del agente saliente. Se salvan solo aquí, al cambiar de dueño.
+    unsafe {
+        fp_save(prev_fp);
+        fp_restore(next_fp);
+        cpu_switch_to(prev_ptr, next_ptr)
+    };
     // Aquí "despertamos" cuando otro agente nos devuelve la CPU.
 }
 

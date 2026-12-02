@@ -1,0 +1,91 @@
+//! Runtime mínimo para agentes en espacio de usuario escritos en Rust:
+//! el `_start`, los wrappers de syscall y el panic handler. Un agente es
+//! un binario no_std que define `#[no_mangle] extern "C" fn umain(x0: u64) -> !`.
+
+use crate::Message;
+
+core::arch::global_asm!(
+    r#"
+.section .text._start
+.global _start
+_start:
+    mov     x29, xzr        // frame pointer limpio: aquí empieza el mundo
+    mov     x30, xzr
+    bl      umain
+1:  b       1b
+"#
+);
+
+#[inline]
+fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") n,
+            inlateout("x0") a => ret,
+            in("x1") b,
+            in("x2") c,
+        );
+    }
+    ret
+}
+
+/// Envía un mensaje (asíncrono; bloquea solo con el buzón lleno).
+pub fn send(dst: u32, msg: &Message) -> i64 {
+    syscall3(crate::sys::SEND, dst as u64, msg as *const Message as u64, 0)
+}
+
+/// Espera un mensaje (filtro: ANY o un AgentId). Devuelve el remitente.
+pub fn receive(filter: u64, msg: &mut Message) -> i64 {
+    syscall3(crate::sys::RECEIVE, filter, msg as *mut Message as u64, 0)
+}
+
+/// Patrón RPC: enviar y esperar la respuesta de ese mismo destinatario.
+pub fn call(dst: u32, msg: &Message, reply: &mut Message) -> i64 {
+    let r = send(dst, msg);
+    if r < 0 {
+        return r;
+    }
+    receive(dst as u64, reply)
+}
+
+pub fn irq_subscribe(irq: u32) -> i64 {
+    syscall3(crate::sys::IRQ_SUBSCRIBE, irq as u64, 0, 0)
+}
+
+pub fn irq_ack(irq: u32) -> i64 {
+    syscall3(crate::sys::IRQ_ACK, irq as u64, 0, 0)
+}
+
+/// Mapea MMIO en el dominio propio (solo agentes del boot image).
+pub fn map_phys(pa: u64, va: u64, len: u64) -> i64 {
+    syscall3(crate::sys::MAP_PHYS, pa, va, len)
+}
+
+pub fn debug_putc(c: u8) {
+    syscall3(crate::sys::DEBUG_PUTC, c as u64, 0, 0);
+}
+
+/// Traza por la consola del kernel (para depurar agentes).
+pub fn debug_print(s: &str) {
+    for b in s.bytes() {
+        debug_putc(b);
+    }
+}
+
+pub fn exit(code: i32) -> ! {
+    syscall3(crate::sys::EXIT, code as u64, 0, 0);
+    unreachable!()
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    debug_print("\n[agente] PANIC");
+    if let Some(loc) = info.location() {
+        debug_print(" en ");
+        debug_print(loc.file());
+    }
+    debug_print("\n");
+    exit(134)
+}

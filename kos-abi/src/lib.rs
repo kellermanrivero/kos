@@ -51,6 +51,9 @@ pub mod sys {
     pub const IRQ_SUBSCRIBE: u64 = 0x1010;
     /// irq_ack(irq) — re-habilita la línea tras atender el dispositivo.
     pub const IRQ_ACK: u64 = 0x1011;
+    /// map_phys(pa, va, len) — mapear MMIO en el dominio del llamador.
+    /// Solo agentes privilegiados (los del boot image).
+    pub const MAP_PHYS: u64 = 0x1020;
     /// putc de depuración (se irá cuando exista el agente tty).
     pub const DEBUG_PUTC: u64 = 1000;
     /// exit(code) — número de Linux, compartido con el puente POSIX.
@@ -60,3 +63,46 @@ pub mod sys {
 /// Errores (negativos, estilo errno).
 pub const ESRCH: i64 = -3; // ese agente no existe
 pub const EINVAL: i64 = -22;
+pub const EPERM: i64 = -1;
+
+/// Identidades conocidas: los agentes del sistema viven en slots fijos,
+/// como los "well-known grains" de Orleans. El 0 es el idle del kernel.
+pub mod agents {
+    pub const PEA: u32 = 1; // emulación POSIX (procesos)
+    pub const VFS: u32 = 2; // sistema de archivos virtual
+    pub const TTY: u32 = 3; // driver de consola (PL011)
+    pub const RAMFS: u32 = 4; // sistema de archivos del initramfs
+    pub const BLK: u32 = 5; // driver de disco virtio-blk
+}
+
+/// El vocabulario entre agentes. data[] según el tag.
+pub mod tag {
+    /// Escribir en un fd. data[0]=fd, data[1]=len (≤32), data[2..6]=bytes.
+    pub const WRITE: u32 = 0x10;
+    /// Respuesta a WRITE. data[0]=resultado (i64: bytes o -errno).
+    pub const WRITE_R: u32 = 0x11;
+}
+
+impl Message {
+    /// Mete hasta 32 bytes de carga en data[2..6].
+    pub fn put_bytes(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.len() <= 32);
+        self.data[1] = bytes.len() as u64;
+        let mut buf = [0u8; 32];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        for i in 0..4 {
+            self.data[2 + i] = u64::from_le_bytes(buf[i * 8..(i + 1) * 8].try_into().unwrap());
+        }
+    }
+
+    /// Saca los bytes de data[2..6] (longitud en data[1]).
+    pub fn get_bytes(&self, out: &mut [u8; 32]) -> usize {
+        for i in 0..4 {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&self.data[2 + i].to_le_bytes());
+        }
+        (self.data[1] as usize).min(32)
+    }
+}
+
+#[cfg(feature = "user")]
+pub mod user;

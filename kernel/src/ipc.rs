@@ -53,7 +53,13 @@ fn filter_accepts(filter: u64, from: u32) -> bool {
 
 /// send(dst, &msg): encolar; bloquear solo con el buzón lleno.
 pub fn sys_send(dst: AgentId, msg_va: u64) -> i64 {
-    let Some(mut msg) = msg_from_user(msg_va) else { return EINVAL };
+    let Some(msg) = msg_from_user(msg_va) else { return EINVAL };
+    ksend(dst, msg)
+}
+
+/// Núcleo de send, usable también por el kernel "en nombre de" el agente
+/// actual (el puente POSIX fabrica mensajes sin pasar por memoria de EL0).
+pub fn ksend(dst: AgentId, mut msg: Message) -> i64 {
     let src = task::current_id();
     msg.from = src as u32; // el kernel firma el remitente: no se falsifica
 
@@ -94,6 +100,14 @@ pub fn sys_send(dst: AgentId, msg_va: u64) -> i64 {
 
 /// receive(filtro, &mut buf): notificaciones primero, luego mensajes.
 pub fn sys_receive(filter: u64, buf_va: u64) -> i64 {
+    let m = krecv(filter);
+    let from = m.from;
+    msg_to_user(buf_va, &m);
+    from as i64
+}
+
+/// Núcleo de receive: bloquea al agente actual hasta tener mensaje.
+pub fn krecv(filter: u64) -> Message {
     let me = task::current_id();
     loop {
         let got: Option<Message> = {
@@ -127,13 +141,32 @@ pub fn sys_receive(filter: u64, buf_va: u64) -> i64 {
         };
 
         match got {
-            Some(m) => {
-                msg_to_user(buf_va, &m);
-                return m.from as i64;
-            }
+            Some(m) => return m,
             None => task::schedule(),
         }
     }
+}
+
+/// map_phys(pa, va, len): ventana MMIO para un driver privilegiado.
+pub fn sys_map_phys(pa: u64, va: u64, len: u64) -> i64 {
+    use crate::aspace::Perms;
+    use kernel::mm::PAGE_SIZE;
+
+    let cur = task::current_id();
+    let table = agents();
+    let a = table[cur].as_mut().unwrap();
+    if !a.privileged {
+        return kos_abi::EPERM;
+    }
+    if pa % PAGE_SIZE != 0 || va % PAGE_SIZE != 0 || len == 0 {
+        return EINVAL;
+    }
+    let Some(asp) = a.aspace.as_mut() else { return EINVAL };
+    let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+    for i in 0..pages {
+        asp.map(va + i * PAGE_SIZE, pa + i * PAGE_SIZE, Perms::UserDevice);
+    }
+    0
 }
 
 /// irq_subscribe(irq): esta línea será una notificación para el llamador.
