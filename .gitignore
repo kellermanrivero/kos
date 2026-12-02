@@ -1,36 +1,20 @@
-# Prerequisites
-*.d
+# Rust
+target/
 
-# Compiled Object files
-*.slo
-*.lo
-*.o
-*.obj
+# Build artifacts
+*.elf
+*.bin
+*.img
+*.cpio
+book/book/
 
-# Precompiled Headers
-*.gch
-*.pch
+# macOS / exFAT junk
+.DS_Store
+._*
 
-# Compiled Dynamic libraries
-*.so
-*.dylib
-*.dll
+# IDEs
+.idea/
+.vscode/
 
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
-
-# Executables
-*.exe
-*.out
-*.app
-
-# CMake / CLion files
-.idea/*
+# Legacy C build dirs
 cmake-build-*/

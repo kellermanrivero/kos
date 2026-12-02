@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["kernel"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+authors = ["Kellerman Rivero <krsloco@gmail.com>"]
+
+# El kernel y los agentes corren sin unwinding: un panic es fatal.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+debug = true
