@@ -7,6 +7,7 @@
 pub mod uart;
 
 use core::panic::PanicInfo;
+use kernel::{fdt::Fdt, hw::Hardware};
 
 // El código de arranque en ensamblador (ver Cap. 1 del libro).
 core::arch::global_asm!(include_str!("boot.s"));
@@ -22,8 +23,30 @@ pub extern "C" fn kmain(dtb: *const u8) -> ! {
     println!("por Kellerman Rivero");
     println!();
     println!("[kernel] DTB en {:p}", dtb);
-    println!("[kernel] nada más que hacer por ahora; durmiendo.");
 
+    // SAFETY: x0 trae el DTB que QEMU dejó en RAM; vive para siempre.
+    let fdt = unsafe { Fdt::from_raw(dtb) }.expect("DTB inválido en x0");
+    let hw = Hardware::discover(&fdt);
+
+    println!("[kernel] inventario de hardware (según el Device Tree):");
+    println!("[kernel]   RAM    {:#x} + {} MB", hw.ram_base, hw.ram_size >> 20);
+    println!("[kernel]   UART   {:#x} (irq {})", hw.uart_base, hw.uart_irq);
+    println!("[kernel]   GICD   {:#x}  GICC {:#x}", hw.gicd_base, hw.gicc_base);
+    println!("[kernel]   timer  irq {}", hw.timer_irq);
+    println!("[kernel]   virtio {} slots mmio, el primero en {:#x}",
+        hw.virtio_count,
+        hw.virtio_slots().first().map(|s| s.base).unwrap_or(0));
+    if let Some((s, e)) = hw.initrd {
+        println!("[kernel]   initrd {:#x}..{:#x}", s, e);
+    }
+    if let Some(args) = hw.bootargs {
+        println!("[kernel]   bootargs \"{}\"", args);
+    }
+    for (addr, size) in fdt.reserved_regions() {
+        println!("[kernel]   reservado {:#x} + {:#x}", addr, size);
+    }
+
+    println!("[kernel] nada más que hacer por ahora; durmiendo.");
     wfe_forever()
 }
 

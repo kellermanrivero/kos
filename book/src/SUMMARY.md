@@ -4,3 +4,4 @@
 
 - [¿Por qué un microkernel de agentes?](cap00-microkernel-de-agentes.md)
 - [El arranque](cap01-el-arranque.md)
+- [El árbol de dispositivos](cap02-el-arbol-de-dispositivos.md)

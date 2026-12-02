@@ -1,5 +1,5 @@
 # K OS — build driver
-TARGET  := aarch64-unknown-none
+TARGET  := aarch64-unknown-none-softfloat
 PROFILE := release
 KERNEL  := target/$(TARGET)/$(PROFILE)/kernel
 IMAGE   := target/$(TARGET)/$(PROFILE)/kos.img

@@ -1,0 +1,9 @@
+# El kernel se compila sin FP/NEON (softfloat: el kernel no debe tocar
+# registros vectoriales) y con strict-align: antes de encender el MMU toda
+# la memoria se comporta como Device y los accesos desalineados abortan.
+#
+# Nota: rustc avisa de que strict-align no está en su lista estable de
+# features; se pasa igualmente a LLVM y es imprescindible pre-MMU. Si algún
+# día se vuelve error duro, la alternativa es un target JSON propio.
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-C", "target-feature=+strict-align"]
