@@ -30,5 +30,6 @@
 - [SA_RESTART: la syscall que se niega a morir](cap25-sa-restart.md)
 - [rm y mkdir: nacer y morir en el árbol](cap26-rm-y-mkdir.md)
 - [Retransmisión: TCP se hace adulto](cap27-retransmision.md)
+- [Buzones por actor: el silo completa su tesis](cap28-buzones-por-actor.md)
 
 [Epílogo](epilogo.md)

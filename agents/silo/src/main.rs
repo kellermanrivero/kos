@@ -32,6 +32,7 @@ const MAX_ACTORS: usize = 32;
 const MAX_ACTIVE: usize = 4;
 const MAX_RESTARTS: u64 = 3;
 const MAX_LINKS: usize = 16;
+const MBOX: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Actor {
@@ -50,6 +51,12 @@ struct Actor {
     abandoned: bool,
     /// Reloj LRU: cuándo se le invocó por última vez.
     last: u64,
+    /// El buzón del actor (cap. 28): (clase, valor). Clase 0 = cast,
+    /// clase 1 = DOWN de un monitor. Acotado: sin sitio, se pierde y
+    /// se confiesa (el backpressure fino es el ejercicio).
+    mbox: [(u8, u64); MBOX],
+    mb_h: usize,
+    mb_n: usize,
 }
 
 const NONE: Actor = Actor {
@@ -63,6 +70,9 @@ const NONE: Actor = Actor {
     active: false,
     abandoned: false,
     last: 0,
+    mbox: [(0, 0); MBOX],
+    mb_h: 0,
+    mb_n: 0,
 };
 static mut ACTORS: [Actor; MAX_ACTORS] = [NONE; MAX_ACTORS];
 static mut LINKS: [Option<(usize, usize)>; MAX_LINKS] = [None; MAX_LINKS];
@@ -102,8 +112,98 @@ fn behave(name: &[u8], state: u64, arg: u64) -> Result<(u64, u64), ()> {
         } else {
             Ok((state + 1, state + 1))
         }
+    } else if name.starts_with(b"ping-") || name.starts_with(b"pong-") {
+        Ok((state + 1, arg)) // el peloteo lo orquesta route_cast
     } else {
         Ok((state, u64::MAX)) // clase desconocida: actor /dev/null
+    }
+}
+
+/// ¿A quién le pasa la pelota este actor? (el enrutado de los casts)
+fn route_cast(name: &[u8]) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
+    let n = name.len().min(16);
+    out[..n].copy_from_slice(&name[..n]);
+    if name.starts_with(b"ping-") {
+        out[..5].copy_from_slice(b"pong-");
+    } else if name.starts_with(b"pong-") {
+        out[..5].copy_from_slice(b"ping-");
+    } else {
+        return None;
+    }
+    Some(out)
+}
+
+/// Encola en el buzón del actor `i`. false = buzón lleno (se confiesa).
+fn enqueue(i: usize, kind: u8, val: u64) -> bool {
+    let a = &mut actors()[i];
+    if a.mb_n >= MBOX {
+        user::debug_print("[silo] buzon lleno: mensaje perdido (confesado)\n");
+        return false;
+    }
+    let t = (a.mb_h + a.mb_n) % MBOX;
+    a.mbox[t] = (kind, val);
+    a.mb_n += 1;
+    true
+}
+
+/// La bomba de buzones (cap. 28): procesa correo pendiente hasta que
+/// todo quede en silencio — con presupuesto, que un bucle de casts no
+/// debe secuestrar al silo.
+fn silo_pump() {
+    let mut budget = 256;
+    loop {
+        let Some(i) = actors()
+            .iter()
+            .position(|a| a.exists && !a.abandoned && a.mb_n > 0)
+        else {
+            break;
+        };
+        if budget == 0 {
+            user::debug_print("[silo] presupuesto del pump agotado\n");
+            break;
+        }
+        budget -= 1;
+        let (kind, val) = {
+            let a = &mut actors()[i];
+            let m = a.mbox[a.mb_h];
+            a.mb_h = (a.mb_h + 1) % MBOX;
+            a.mb_n -= 1;
+            m
+        };
+        if kind == 1 {
+            // Un DOWN de verdad: consumido del buzón, no un contador mágico.
+            actors()[i].events += 1;
+            store_save(i);
+            user::debug_print("[silo] DOWN entregado: el monitor proceso la noticia\n");
+            continue;
+        }
+        let (name, nlen, state) = {
+            let a = &mut actors()[i];
+            a.msgs += 1;
+            a.last = tick();
+            (a.name, a.name_len, a.state)
+        };
+        match behave(&name[..nlen], state, val) {
+            Ok((st, _)) => {
+                actors()[i].state = st;
+                store_save(i);
+                if val > 0 {
+                    if let Some(dest) = route_cast(&name[..nlen]) {
+                        let dlen = nlen;
+                        if let Some(j) = activate(&dest[..dlen]) {
+                            enqueue(j, 0, val - 1);
+                        }
+                    }
+                }
+            }
+            Err(()) => {
+                supervise_crash(i);
+                store_save(i);
+                propagate_links(i);
+                notify_monitors(i);
+            }
+        }
     }
 }
 
@@ -217,9 +317,9 @@ fn notify_monitors(crashed: usize) {
     for m in monitors().iter() {
         if let Some((watcher, target)) = *m {
             if target == crashed && actors()[watcher].exists {
-                actors()[watcher].events += 1;
-                store_save(watcher);
-                user::debug_print("[silo] monitor avisado: presencio una caida\n");
+                // Desde el cap. 28, la noticia es un MENSAJE: espera en
+                // el buzón del vigía hasta que la bomba la entregue.
+                enqueue(watcher, 1, crashed as u64);
             }
         }
     }
@@ -364,6 +464,23 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 }
             }
 
+            tag::SILO_CAST => {
+                store_init();
+                let mut name = [0u8; 32];
+                let nlen = msg.get_bytes(&mut name);
+                reply.tag = tag::SILO_CAST_R;
+                reply.data[0] = (match activate(&name[..nlen.min(16)]) {
+                    Some(i) => {
+                        if enqueue(i, 0, msg.data[0]) {
+                            0
+                        } else {
+                            -11i64 // EAGAIN: buzón lleno
+                        }
+                    }
+                    None => -28,
+                }) as u64;
+            }
+
             tag::SILO_LINK | tag::SILO_MONITOR => {
                 store_init();
                 // bytes = "a b": enlazar/monitorizar (activando si toca).
@@ -417,5 +534,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             _ => continue,
         }
         user::send(from, &reply);
+        // Tras cada mensaje externo: drenar los buzones internos.
+        silo_pump();
     }
 }

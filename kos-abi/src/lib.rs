@@ -298,6 +298,11 @@ pub mod tag {
     /// el otro cae con él. → SILO_LINK_R: data[0] = 0 o -errno.
     pub const SILO_LINK: u32 = 0x54;
     pub const SILO_LINK_R: u32 = 0x55;
+    /// cast (cap. 28): envío ASÍNCRONO al buzón del actor. bytes=nombre,
+    /// data[0]=argumento. → SILO_CAST_R: data[0]=0 (encolado) o -errno.
+    /// Los actores ping-*/pong-* se responden entre ellos por sus buzones.
+    pub const SILO_CAST: u32 = 0x58;
+    pub const SILO_CAST_R: u32 = 0x59;
     /// Monitorizar (cap. 23): bytes = "vigía objetivo". Cuando el
     /// objetivo caiga, el vigía se entera (su contador de eventos sube)
     /// SIN morir. → SILO_MONITOR_R: data[0] = 0 o -errno.

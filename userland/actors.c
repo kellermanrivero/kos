@@ -19,6 +19,7 @@
 #define SILO_LIST  0x52
 #define SILO_LINK  0x54
 #define SILO_MON   0x56
+#define SILO_CAST  0x58
 
 struct kmsg {
     unsigned from, tag;
@@ -83,6 +84,18 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (argc >= 4 && !strcmp(argv[1], "cast")) {
+        m.tag = SILO_CAST;
+        m.data[0] = strtoull(argv[3], 0, 10);
+        put_bytes(&m, argv[2], strlen(argv[2]));
+        if (silo_rpc(&m) < 0) { printf("actors: sin silo\n"); return 1; }
+        if ((long long)m.data[0] < 0)
+            printf("actors: buzon lleno o silo sin sitio\n");
+        else
+            printf("mensaje encolado en el buzon de %s\n", argv[2]);
+        return 0;
+    }
+
     if (argc >= 4 && (!strcmp(argv[1], "link") || !strcmp(argv[1], "monitor"))) {
         int mon = argv[1][0] == 'm';
         char pair[32];
@@ -99,7 +112,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("uso: actors list | call <nombre> <n> | link <a> <b> | monitor <vigia> <objetivo>\n");
+    printf("uso: actors list | call <n> <v> | cast <n> <v> | link <a> <b> | monitor <v> <o>\n");
+    printf("     cast ping-X N: peloteo asincrono ping/pong por buzones\n");
     printf("clases: echo-*  count-*  boom-* (explota cada 3a llamada)\n");
     return 1;
 }
