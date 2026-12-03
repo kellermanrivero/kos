@@ -5,9 +5,12 @@
 //! expropiado por el timer: en cada tick, el agente en curso pierde la CPU
 //! si hay otro listo.
 //!
-//! Convención de concurrencia (un solo core): TODO acceso al planificador
-//! ocurre con las IRQ enmascaradas — ya sea porque venimos de una excepción
-//! (la CPU las enmascara sola) o porque schedule() las apaga él mismo.
+//! Convención de concurrencia (cap. 19, SMP con Big Kernel Lock): TODO
+//! el código del kernel corre bajo el BKL (adquirido al entrar por una
+//! excepción, soltado al volver a EL0 — la propiedad viaja con la CPU a
+//! través de los cambios de contexto). Dentro del kernel, además, las
+//! IRQ están enmascaradas (el propio lock las apaga en este core). Cada
+//! CPU tiene su CURRENT y su agente idle; la tabla de agentes es una.
 
 use crate::aspace::{AddrSpace, Perms};
 use crate::trap::TrapFrame;
@@ -106,33 +109,64 @@ pub fn fp_install(src: &FpState) {
 
 extern "C" {
     fn cpu_switch_to(prev: *mut Context, next: *const Context);
-    fn ret_to_user();
+    fn first_ret_to_user();
     fn fp_save(state: *mut FpState);
     fn fp_restore(state: *const FpState);
 }
 
-/// La tabla de agentes. Slot 0 es el "idle": el contexto de arranque.
-/// SAFETY: ver la convención de concurrencia del módulo.
-static mut AGENTS: [Option<Box<Agent>>; MAX_AGENTS] = [const { None }; MAX_AGENTS];
-static mut CURRENT: AgentId = 0;
+/// Cuántos cores soportamos (QEMU arranca con -smp 4).
+pub const MAX_CPUS: usize = 4;
 
-/// ¿El timer pidió replanificar?
-pub static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
+/// El slot del agente idle de cada core: el 0 para el core 0 (historia),
+/// y los últimos de la tabla para los demás (63, 62, 61).
+pub fn idle_slot(cpu: usize) -> AgentId {
+    if cpu == 0 {
+        0
+    } else {
+        MAX_AGENTS - cpu
+    }
+}
+
+fn is_idle_slot(slot: AgentId) -> bool {
+    slot == 0 || slot > MAX_AGENTS - MAX_CPUS
+}
+
+/// La tabla de agentes (una sola, compartida bajo el BKL). Los slots
+/// idle de cada core están reservados (ver idle_slot).
+static mut AGENTS: [Option<Box<Agent>>; MAX_AGENTS] = [const { None }; MAX_AGENTS];
+static mut CURRENT: [AgentId; MAX_CPUS] = [0; MAX_CPUS];
+
+/// ¿El timer pidió replanificar? (uno por core: cada cual su tick)
+const FLAG: AtomicBool = AtomicBool::new(false);
+pub static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [FLAG; MAX_CPUS];
 
 pub(crate) fn agents() -> &'static mut [Option<Box<Agent>>; MAX_AGENTS] {
-    // SAFETY: single-core + IRQs enmascaradas en todos los llamadores.
+    // SAFETY: todos los llamadores sostienen el BKL (convención cap. 19).
     unsafe { &mut *core::ptr::addr_of_mut!(AGENTS) }
 }
 
 pub fn current_id() -> AgentId {
-    unsafe { CURRENT }
+    unsafe { (*core::ptr::addr_of!(CURRENT))[cpu::cpu_id()] }
 }
 
-/// Registra el contexto de arranque como agente 0 (idle, sin dominio).
+fn set_current(id: AgentId) {
+    unsafe { (*core::ptr::addr_of_mut!(CURRENT))[cpu::cpu_id()] = id };
+}
+
+/// Busca un slot libre que NO sea un idle reservado.
+fn free_slot() -> Option<AgentId> {
+    let table = agents();
+    (1..=MAX_AGENTS - MAX_CPUS).find(|&i| table[i].is_none())
+}
+
+/// Registra el contexto de arranque de cada core como su agente idle
+/// (sin dominio). Los secundarios aún duermen; sus slots los esperan.
 pub fn init_idle() {
-    agents()[0] = Some(Box::new(Agent {
-        id: 0,
-        state: State::Running,
+    for cpu in 0..MAX_CPUS {
+        unsafe { (*core::ptr::addr_of_mut!(CURRENT))[cpu] = idle_slot(cpu) };
+        agents()[idle_slot(cpu)] = Some(Box::new(Agent {
+            id: idle_slot(cpu),
+            state: State::Running,
         ctx: Context::default(),
         aspace: None,
         mbox: alloc::collections::VecDeque::new(),
@@ -146,17 +180,15 @@ pub fn init_idle() {
         sig_handlers: Box::new([0; 64]),
         grants: [None; MAX_GRANTS_PER],
         kstack_pa: 0,
-    }));
+        }));
+    }
 }
 
 /// Crea un agente listo para correr `code` en EL0.
 ///
 /// `entry_frame` fija los registros iniciales visibles para el agente.
 pub fn spawn(aspace: AddrSpace, entry: u64, user_sp: u64, x0: u64, x8: u64) -> AgentId {
-    let slot = agents()
-        .iter()
-        .position(|a| a.is_none())
-        .expect("tabla de agentes llena");
+    let slot = free_slot().expect("tabla de agentes llena");
     spawn_at(slot, aspace, entry, user_sp, x0, 0, x8, false)
 }
 
@@ -195,7 +227,7 @@ pub fn spawn_at(
 
     let mut ctx = Context::default();
     ctx.sp = frame_va;
-    ctx.lr = ret_to_user as usize as u64;
+    ctx.lr = first_ret_to_user as usize as u64;
 
     agents()[slot] = Some(Box::new(Agent {
         id: slot,
@@ -226,10 +258,7 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
         (p.aspace.as_mut().expect("fork sin dominio").duplicate(), p.brk, p.mmap_next)
     };
 
-    let slot = agents()
-        .iter()
-        .position(|a| a.is_none())
-        .expect("tabla de agentes llena");
+    let slot = free_slot().expect("tabla de agentes llena");
 
     let kstack_pa =
         FRAMES.lock().alloc_contiguous(KSTACK_PAGES).expect("sin memoria para kstack");
@@ -249,7 +278,7 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
 
     let mut ctx = Context::default();
     ctx.sp = frame_va;
-    ctx.lr = ret_to_user as usize as u64;
+    ctx.lr = first_ret_to_user as usize as u64;
 
     // El hijo hereda también el estado FP del padre, tal cual.
     let fp = {
@@ -312,7 +341,8 @@ pub fn exec_current(
         let asid = (cur as u64) & 0xff;
         let ttbr0 = a.aspace.as_ref().unwrap().l0_pa | (asid << 48);
         crate::cpu::write_sysreg!(ttbr0_el1, ttbr0);
-        unsafe { core::arch::asm!("tlbi vmalle1", "dsb ish", "isb") };
+        // Broadcast (is): otro core pudo cachear traducciones de este ASID.
+        unsafe { core::arch::asm!("tlbi vmalle1is", "dsb ish", "isb") };
     }
     frame.x = [0; 30];
     frame.x30 = 0;
@@ -329,14 +359,15 @@ pub fn exec_current(
 pub fn schedule() {
     let (prev_ptr, next_ptr, prev_fp, next_fp) = {
         let table = agents();
-        let cur = unsafe { CURRENT };
+        let cpu = cpu::cpu_id();
+        let cur = current_id();
 
-        // Buscar el siguiente listo, empezando tras el actual. El idle
-        // (slot 0) no compite: es solo el plan B cuando no hay nadie.
+        // Buscar el siguiente listo, empezando tras el actual. Los idle
+        // (uno por core) no compiten: son el plan B cuando no hay nadie.
         let mut next = None;
         for off in 1..=MAX_AGENTS {
             let cand = (cur + off) % MAX_AGENTS;
-            if cand == 0 {
+            if is_idle_slot(cand) {
                 continue;
             }
             if let Some(a) = table[cand].as_ref() {
@@ -356,10 +387,10 @@ pub fn schedule() {
                 if cur_runnable {
                     return; // nadie más: seguimos nosotros
                 }
-                if cur == 0 {
+                if cur == idle_slot(cpu) {
                     return; // el idle no puede cederse a sí mismo
                 }
-                0 // todos duermen: que entre el idle
+                idle_slot(cpu) // todos duermen: que entre MI idle
             }
         };
 
@@ -388,7 +419,7 @@ pub fn schedule() {
             (&next_agent.ctx as *const Context, &*next_agent.fp as *const FpState)
         };
 
-        unsafe { CURRENT = next };
+        set_current(next);
         (prev_ptr, next_ptr, prev_fp, next_fp)
     };
 
@@ -404,12 +435,12 @@ pub fn schedule() {
 
 /// Hook del timer: pide replanificación (se materializa al volver a EL0).
 pub fn on_tick() {
-    NEED_RESCHED.store(true, Ordering::Relaxed);
+    NEED_RESCHED[cpu::cpu_id()].store(true, Ordering::Relaxed);
 }
 
 /// Si el tick lo pidió, replanifica. Se llama al final de una IRQ de EL0.
 pub fn maybe_resched() {
-    if NEED_RESCHED.swap(false, Ordering::Relaxed) {
+    if NEED_RESCHED[cpu::cpu_id()].swap(false, Ordering::Relaxed) {
         schedule();
     }
 }
@@ -423,7 +454,7 @@ pub fn sys_reap(slot: u64) -> i64 {
         return kos_abi::EPERM;
     }
     let slot = slot as usize;
-    if slot == 0 || slot >= MAX_AGENTS {
+    if slot >= MAX_AGENTS || is_idle_slot(slot) {
         return kos_abi::EINVAL;
     }
     match table[slot].as_ref().map(|a| a.state) {
@@ -489,7 +520,7 @@ pub fn dump_current_walk(va: u64) {
 pub fn exit_current() -> ! {
     {
         let table = agents();
-        let cur = unsafe { CURRENT };
+        let cur = current_id();
         if let Some(a) = table[cur].as_mut() {
             a.state = State::Dead;
             // El AddrSpace se libera aquí; la kstack la reusamos cuando
@@ -501,11 +532,14 @@ pub fn exit_current() -> ! {
     unreachable!("un agente muerto no despierta");
 }
 
-/// El bucle del agente 0: ceder la CPU y dormir hasta la próxima IRQ.
+/// El bucle del agente idle de cada core: ofrecer la CPU bajo el BKL y
+/// dormir hasta la próxima IRQ. El lock se suelta ANTES del wfi — dormir
+/// con el lock gigante sería estrangular a los demás cores.
 pub fn idle_loop() -> ! {
     loop {
-        cpu::disable_irqs();
+        crate::bkl_acquire();
         schedule();
+        crate::bkl_release();
         cpu::enable_irqs();
         unsafe { core::arch::asm!("wfi") };
     }

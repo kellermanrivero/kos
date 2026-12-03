@@ -22,11 +22,16 @@ static TVAL: AtomicU64 = AtomicU64::new(0);
 pub fn init(irq: u32) {
     IRQ.store(irq, Ordering::Relaxed);
     let freq = read_sysreg!(cntfrq_el0); // 62.5 MHz en QEMU virt
-    let tval = freq / HZ;
-    TVAL.store(tval, Ordering::Relaxed);
+    TVAL.store(freq / HZ, Ordering::Relaxed);
+    init_cpu();
+}
 
-    write_sysreg!(cntp_tval_el0, tval);
+/// Cada core arma SU timer (los registros CNTP son por-CPU) y habilita
+/// la PPI 30 en SU banco del distribuidor (cap. 19).
+pub fn init_cpu() {
+    write_sysreg!(cntp_tval_el0, TVAL.load(Ordering::Relaxed));
     write_sysreg!(cntp_ctl_el0, 1); // ENABLE=1, IMASK=0
+    crate::gic::enable(IRQ.load(Ordering::Relaxed));
 }
 
 /// Atiende el tick: rearma, cuenta y avisa al planificador.

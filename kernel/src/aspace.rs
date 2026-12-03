@@ -328,13 +328,15 @@ impl AddrSpace {
 }
 
 /// Purga completa del TLB (tras degradar permisos en masa en duplicate).
+/// Variante `is`: con SMP (cap. 19), el broadcast a los demás cores no
+/// es opcional — su TLB también recuerda permisos que ya no existen.
 fn tlb_flush_all() {
-    unsafe { core::arch::asm!("tlbi vmalle1", "dsb ish", "isb") };
+    unsafe { core::arch::asm!("tlbi vmalle1is", "dsb ish", "isb") };
 }
 
-/// Purga una sola página (todas las ASID), tras romper su COW.
+/// Purga una sola página (todas las ASID, todos los cores).
 fn tlb_flush_page(va: u64) {
-    unsafe { core::arch::asm!("tlbi vaae1, {0}", "dsb ish", "isb", in(reg) va >> 12) };
+    unsafe { core::arch::asm!("tlbi vaae1is, {0}", "dsb ish", "isb", in(reg) va >> 12) };
 }
 
 impl Drop for AddrSpace {

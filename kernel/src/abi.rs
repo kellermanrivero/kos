@@ -114,6 +114,16 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
             task::exit_current();
         }
         SYS_SET_TID_ADDRESS => task::current_id() as i64,
+        168 => {
+            // getcpu(cpu*, node*): ¿en qué core corro? (la demo del cap. 19)
+            if a0 != 0 {
+                copy_to_user(a0, &(crate::cpu::cpu_id() as u32).to_le_bytes());
+            }
+            if a1 != 0 {
+                copy_to_user(a1, &0u32.to_le_bytes());
+            }
+            0
+        }
         113 => {
             // clock_gettime: el contador del timer dividido con cuidado.
             let cnt = crate::cpu::read_sysreg!(cntpct_el0);

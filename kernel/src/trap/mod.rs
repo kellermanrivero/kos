@@ -67,8 +67,19 @@ fn dump_sync(frame: &TrapFrame, from: &str) -> ! {
 }
 
 /// Punto de entrada común desde vectors.s.
+///
+/// SMP (cap. 19): aquí se adquiere el Big Kernel Lock. La propiedad
+/// viaja con la CPU a través de los cambios de contexto: quien sale a
+/// EL0 lo suelta (el drop del guard de SU entrada), y la CPU queda en
+/// kernel-con-lock desde la excepción hasta el eret.
 #[no_mangle]
 extern "C" fn trap_handler(frame: &mut TrapFrame, kind: u64) {
+    crate::bkl_acquire();
+    dispatch(frame, kind);
+    crate::bkl_release();
+}
+
+fn dispatch(frame: &mut TrapFrame, kind: u64) {
     match kind {
         K_EL1_IRQ => handle_irq(),
         K_EL0_IRQ => {

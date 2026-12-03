@@ -146,3 +146,44 @@ _start:
 .Lhang:
     wfe
     b       .Lhang
+
+// --- Arranque de cores secundarios (cap. 19) ----------------------------
+// PSCI CPU_ON nos trae aquí: EL1, MMU apagado, x0 = context_id — que
+// usamos para pasar el TOPE FÍSICO de la pila de este core. Las tablas
+// de arranque ya las construyó el core 0: solo hay que cargarlas y
+// encender el MMU con la misma receta.
+.global secondary_entry
+secondary_entry:
+    mov     x20, x0                 // tope de pila (física)
+
+    mov     x1, #(3 << 20)          // FP/SIMD para EL0/EL1
+    msr     cpacr_el1, x1
+
+    phys_addr x3, __boot_pt_l0_lo
+    phys_addr x4, __boot_pt_l0_hi
+    msr     ttbr0_el1, x3
+    msr     ttbr1_el1, x4
+    ldr     x2, =0xff00
+    msr     mair_el1, x2
+    ldr     x2, =0x2B5103510
+    msr     tcr_el1, x2
+    dsb     sy
+    tlbi    vmalle1
+    dsb     sy
+    isb
+    mrs     x2, sctlr_el1
+    orr     x2, x2, #1
+    orr     x2, x2, #(1 << 2)
+    orr     x2, x2, #(1 << 12)
+    msr     sctlr_el1, x2
+    isb
+    ldr     x2, =.Lsec_high
+    br      x2
+.Lsec_high:
+    ldr     x1, =0xffff000000000000 // la misma pila, vista en la mitad alta
+    add     sp, x20, x1
+    mrs     x0, mpidr_el1
+    and     x0, x0, #0xff
+    bl      secondary_main          // no retorna
+1:  wfe
+    b       1b

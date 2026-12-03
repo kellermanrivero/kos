@@ -58,6 +58,7 @@ pub fn post(slot: usize, sig: u64) -> i64 {
     }
     let cur = task::current_id();
     let fatal;
+    let running;
     {
         let table = agents();
         let Some(a) = table.get_mut(slot).and_then(|x| x.as_mut()) else {
@@ -74,10 +75,14 @@ pub fn post(slot: usize, sig: u64) -> i64 {
         }
         let handler = a.sig_handlers[sig as usize];
         fatal = sig == SIGKILL || (handler == 0 && !default_ignores(sig));
+        running = a.state == State::Running;
         a.sig_pending |= 1 << sig;
     }
-    if fatal && slot != cur {
-        // Muerte inmediata, aunque duerma en un receive del kernel.
+    // Muerte inmediata, aunque duerma en un receive del kernel. PERO si
+    // la víctima está CORRIENDO en otro core (SMP, cap. 19), liberar su
+    // dominio bajo sus pies sería fatal para el core equivocado: queda
+    // pendiente y su propio trap (≤ un tick) ejecutará la sentencia.
+    if fatal && slot != cur && !running {
         task::kill_agent(slot, 128 + sig);
     }
     // Si la víctima soy yo, deliver_pending() me ajusticia al salir del trap.

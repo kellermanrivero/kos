@@ -46,8 +46,15 @@ pub fn init(gicd_base: u64, gicc_base: u64) {
     GICC.store(gicc_base, Ordering::Relaxed);
 
     write32(gicd_base, GICD_CTLR, 1); // habilitar el distributor
-    write32(gicc_base, GICC_PMR, 0xff); // aceptar cualquier prioridad
-    write32(gicc_base, GICC_CTLR, 1); // habilitar esta cpu interface
+    init_cpu();
+}
+
+/// La mitad por-core: los registros de la cpu interface están BANQUEADOS
+/// (cada CPU ve los suyos), así que cada core debe presentarse (cap. 19).
+pub fn init_cpu() {
+    let gicc = GICC.load(Ordering::Relaxed);
+    write32(gicc, GICC_PMR, 0xff); // aceptar cualquier prioridad
+    write32(gicc, GICC_CTLR, 1); // habilitar esta cpu interface
 }
 
 /// Habilita una interrupción y la encamina al core 0.

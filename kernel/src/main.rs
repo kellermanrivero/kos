@@ -30,6 +30,42 @@ use kernel::{fdt::Fdt, hw::Hardware};
 pub static FRAMES: sync::SpinLock<FrameAllocator> =
     sync::SpinLock::new(FrameAllocator::empty());
 
+/// El Big Kernel Lock (cap. 19): UN lock para todo el kernel, al estilo
+/// del Linux 2.0. Se adquiere al entrar por una excepción y se suelta al
+/// SALIR a EL0 — y como un cambio de contexto puede hacer que entre un
+/// contexto y salga OTRO, la propiedad no puede vivir en un guard de
+/// pila: es un flag global con puntos de liberación explícitos (el final
+/// de trap_handler, el trampolín first_ret_to_user de los contextos
+/// recién nacidos, y el idle). Burdo, histórico y correcto.
+static BKL_OWNER: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub fn bkl_acquire() {
+    use core::sync::atomic::Ordering;
+    cpu::disable_irqs();
+    let me = cpu::cpu_id();
+    if BKL_OWNER.load(Ordering::Relaxed) == me {
+        return; // re-entrada: solo ocurre camino de un pánico del kernel
+    }
+    while BKL_OWNER
+        .compare_exchange_weak(usize::MAX, me, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn bkl_release() {
+    BKL_OWNER.store(usize::MAX, core::sync::atomic::Ordering::Release);
+}
+
+/// El eslabón que faltaba: un agente recién nacido entra a EL0 por aquí
+/// (no por el final de trap_handler), así que suelta el lock él mismo.
+#[no_mangle]
+extern "C" fn bkl_release_c() {
+    bkl_release();
+}
+
 // El código de arranque en ensamblador (ver Cap. 1 del libro).
 core::arch::global_asm!(include_str!("boot.s"));
 
@@ -161,6 +197,57 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
     }
     println!();
 
+    // Despertar los otros cores — lo ÚLTIMO: a partir de aquí la tabla de
+    // agentes es territorio compartido y manda el BKL.
+    start_secondaries();
+
+    task::idle_loop()
+}
+
+/// PSCI CPU_ON (0xC4000003) por el conducto HVC: QEMU hace de firmware.
+fn psci_cpu_on(target: u64, entry_pa: u64, context: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "hvc #0",
+            inlateout("x0") 0xC400_0003u64 => ret,
+            in("x1") target,
+            in("x2") entry_pa,
+            in("x3") context,
+        );
+    }
+    ret
+}
+
+/// Enciende los cores 1..MAX_CPUS: a cada uno, una pila de kernel nueva y
+/// la dirección FÍSICA de secondary_entry (arrancan con el MMU apagado).
+fn start_secondaries() {
+    extern "C" {
+        fn secondary_entry();
+    }
+    let entry_pa = (secondary_entry as usize as u64) & 0x0000_ffff_ffff_ffff;
+    for cpu in 1..task::MAX_CPUS as u64 {
+        let Some(stack_pa) = FRAMES.lock().alloc_contiguous(4) else {
+            println!("[kernel] sin memoria para la pila del core {}", cpu);
+            continue;
+        };
+        let stack_top = stack_pa + 4 * mm::PAGE_SIZE;
+        let r = psci_cpu_on(cpu, entry_pa, stack_top);
+        if r != 0 {
+            println!("[kernel] core {} no disponible (PSCI {})", cpu, r);
+        }
+    }
+}
+
+/// Aquí aterriza cada core secundario, ya en la mitad alta y con pila.
+#[no_mangle]
+extern "C" fn secondary_main(cpu: u64) -> ! {
+    trap::init(); // su VBAR
+    gic::init_cpu(); // su cpu interface (banqueada)
+    timer::init_cpu(); // su timer y su banco de la PPI 30
+    bkl_acquire();
+    println!("[kernel] core {} en marcha", cpu);
+    bkl_release();
     task::idle_loop()
 }
 

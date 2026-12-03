@@ -159,6 +159,14 @@ cpu_switch_to:
 ret_to_user:
     kernel_exit
 
+// Variante para el PRIMER despegue bajo SMP (cap. 19): un contexto nuevo
+// no pasa por el final de trap_handler, así que debe soltar el Big
+// Kernel Lock él mismo antes de saltar a EL0.
+.global first_ret_to_user
+first_ret_to_user:
+    bl      bkl_release_c
+    b       ret_to_user
+
 // Estado FP/SIMD de EL0 (el kernel, softfloat, nunca toca estos registros,
 // así que solo cambian de dueño en el cambio de contexto).
 // fp_save(x0 = *mut FpState) / fp_restore(x0 = *const FpState)

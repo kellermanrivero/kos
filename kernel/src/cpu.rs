@@ -21,6 +21,12 @@ macro_rules! write_sysreg {
 
 pub(crate) use {read_sysreg, write_sysreg};
 
+/// ¿En qué core corre esto? (MPIDR_EL1.Aff0: 0..3 en la virt)
+#[inline]
+pub fn cpu_id() -> usize {
+    (read_sysreg!(mpidr_el1) & 0xff) as usize
+}
+
 /// Desenmascara las IRQ en el PSTATE (DAIF.I = 0).
 #[inline]
 pub fn enable_irqs() {

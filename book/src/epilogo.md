@@ -24,10 +24,13 @@ repositorio y este libro son la misma cosa; el `git log` es el índice.
 - **Un sistema honesto**: cada atajo está confesado en su capítulo, y
   casi todos los remedios son ejercicios de espacio de usuario.
 
-## La lista honesta de lo que falta
+## La lista honesta de lo que faltaba
 
-En orden aproximado de "cuánto aprenderías haciéndolo". Las deudas que
-el libro ya pagó quedan tachadas, con su capítulo:
+Cuando este epílogo se escribió por primera vez, las ocho deudas de
+abajo estaban vivas y el libro terminaba aquí. Los capítulos 12 a 19
+las pagaron una por una — quedan tachadas, con el capítulo que las
+saldó, porque un libro de sistemas debe enseñar también esto: las
+listas de deuda técnica se escriben para ejecutarlas.
 
 1. ~~**Copy-on-write en fork**~~ — pagada en el **capítulo 12** (y de
    regalo destapó el bug del TLS sin conmutar).
@@ -46,8 +49,9 @@ el libro ya pagó quedan tachadas, con su capítulo:
 6. ~~**virtio-net**~~ — pagada en el **capítulo 17**: dos virtqueues,
    ARP + IPv4 + UDP en el agente, y `dns example.com` contra tu resolver
    real. TCP queda como el ejercicio estrella.
-7. **SMP** — despertar los otros cores (`sev`), un lock de verdad en el
-   planificador, y el modelo de actores demostrando por qué escala.
+7. ~~**SMP**~~ — pagada en el **capítulo 19**: PSCI, cuatro cores, el
+   Big Kernel Lock del Linux 2.0, y `spin | spin | spin | spin`
+   repartido por los cuatro — el modelo de actores escalando en vivo.
 8. ~~**El silo adulto**~~ — pagada en el **capítulo 18**: desactivación
    LRU con almacén de estado, links que comparten destino, y el
    supervisor que sabe rendirse. Monitores y almacén externo quedan de
@@ -66,9 +70,21 @@ escondido en el último slot con su offset dentro de página (10), los
 contadores que pisaron la carga útil del mensaje (11), el TPIDR_EL0
 sin conmutar que dejó a cada proceso escribiendo su errno en el TLS de
 otro — en silencio durante cinco capítulos (12), el READ aparcado de
-un muerto comiéndose la siguiente línea del teclado (14), y el wakeup
+un muerto comiéndose la siguiente línea del teclado (14), el wakeup
 perdido del driver de red: la respuesta ya estaba en el anillo,
-anunciada por una notificación que otro bucle se había tragado (17).
-Ningún manual los cuenta; todos los sistemas reales los tienen.
+anunciada por una notificación que otro bucle se había tragado (17), y
+el agente recién nacido que salía a EL0 con el candado gigante puesto,
+congelando los cuatro cores con su primer syscall (19). Ningún manual
+los cuenta; todos los sistemas reales los tienen.
+
+## La lista nueva
+
+Pagar deudas genera deudas nuevas — más pequeñas, mejor acotadas, cada
+una confesada en su capítulo. Para quien quiera seguir: EINTR (que las
+señales interrumpan syscalls, 14), la escritura en los FS y un caché de
+bloques (15), TCP sobre el agente net (17), los `monitor` de Erlang y
+un almacén de actores externo al silo (18), y la noble tarea de
+sustituir el candado gigante por locks de grano fino — y MEDIR cuánto
+importa (19).
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

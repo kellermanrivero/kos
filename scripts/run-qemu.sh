@@ -7,6 +7,7 @@ KERNEL="$1"; shift
 exec qemu-system-aarch64 \
     -M virt \
     -cpu cortex-a53 \
+    -smp 4 \
     -m 512M \
     -display none \
     -serial mon:stdio \
