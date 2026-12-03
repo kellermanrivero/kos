@@ -59,6 +59,13 @@ pub fn sys_kill(pid: u64, sig: u64) -> i64 {
     post(pid as usize, sig)
 }
 
+/// Señal del propio kernel al agente que corre: SIGPIPE al escribir en
+/// una tubería sin lectores (cap. 40). Sin peaje de privilegio — el
+/// remitente es la casa.
+pub fn post_current(sig: u64) -> i64 {
+    post(task::current_id(), sig)
+}
+
 /// SIG_POST nativo (lo usa el PEA para repartir el Ctrl-C del tty).
 pub fn sys_sig_post(slot: u64, sig: u64) -> i64 {
     let cur = task::current_id();

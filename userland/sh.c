@@ -102,7 +102,9 @@ static void run(char **argv) {
                 dup2(ofd, 1);
                 close(ofd);
             }
-            char *envp[] = { "PATH=/bin", "TERM=vt100", 0 };
+            /* TMPDIR en el disco ext2 (cap. 40): tac y sort guardan ahí
+             * sus archivos temporales — el ramfs no deja escribir. */
+            char *envp[] = { "PATH=/bin", "TERM=vt100", "TMPDIR=/disk/tmp", 0 };
             execve(path[s], stage[s], envp);
             printf("sh: no pude ejecutar %s\n", path[s]);
             _exit(127);

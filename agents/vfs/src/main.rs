@@ -241,10 +241,14 @@ struct Of {
     /// Los flags del open (cap. 38): la respuesta verdadera a F_GETFL.
     /// BFD pregunta antes de escribir un archive; mentirle cuesta un `ar`.
     flags: u32,
+    /// La ruta absoluta con que se abrió (cap. 40): openat(dirfd, "aa")
+    /// resuelve "aa" contra ESTA ruta del dirfd, no contra el cwd.
+    path: [u8; 32],
+    plen: u8,
 }
 
 const MAX_OF: usize = 64;
-const OF_FREE: Of = Of { node: Node::Free, pos: 0, refs: 0, emitted: 0, flags: 0 };
+const OF_FREE: Of = Of { node: Node::Free, pos: 0, refs: 0, emitted: 0, flags: 0, path: [0; 32], plen: 0 };
 static mut OFS: [Of; MAX_OF] = [OF_FREE; MAX_OF];
 
 fn ofs() -> &'static mut [Of; MAX_OF] {
@@ -254,7 +258,7 @@ fn ofs() -> &'static mut [Of; MAX_OF] {
 
 fn of_alloc(node: Node) -> Option<usize> {
     let slot = ofs().iter().position(|o| o.node == Node::Free)?;
-    ofs()[slot] = Of { node, pos: 0, refs: 1, emitted: 0, flags: 0 };
+    ofs()[slot] = Of { node, pos: 0, refs: 1, emitted: 0, flags: 0, path: [0; 32], plen: 0 };
     Some(slot)
 }
 
@@ -339,6 +343,22 @@ enum Res {
     Bad,
 }
 
+/// La familia *at() (cap. 40): corr = dirfd+1 (0 = AT_FDCWD). Devuelve
+/// la ruta absoluta del directorio abierto, que sirve de base para
+/// resolver rutas relativas como "aa".
+fn fd_base(owner: u32, corr: u64) -> Option<([u8; 32], usize)> {
+    if corr == 0 {
+        return None;
+    }
+    match resolve(owner, corr - 1) {
+        Res::Open(i) => {
+            let of = &ofs()[i];
+            (of.plen > 0).then(|| (of.path, of.plen as usize))
+        }
+        _ => None,
+    }
+}
+
 fn resolve(owner: u32, fd: u64) -> Res {
     if fd >= NFD as u64 {
         return Res::Bad;
@@ -387,14 +407,31 @@ fn cwd(owner: u32) -> &'static mut ([u8; 32], usize) {
 /// Resuelve `input` contra el cwd de `owner`, normalizando "." y "..".
 /// Devuelve la ruta canónica (sin '/' inicial) o None si no cabe.
 fn resolve_path(owner: u32, input: &[u8]) -> Option<([u8; 32], usize)> {
+    resolve_path_at(owner, None, input)
+}
+
+fn resolve_path_at(
+    owner: u32,
+    base: Option<([u8; 32], usize)>,
+    input: &[u8],
+) -> Option<([u8; 32], usize)> {
     let mut out = [0u8; 32];
     let mut len = 0usize;
 
-    // Punto de partida: la raíz si es absoluta, el cwd si no.
+    // Punto de partida: la raíz si es absoluta; si no, la ruta del
+    // dirfd (cap. 40) o el cwd de toda la vida.
     if input.first() != Some(&b'/') {
-        let c = cwd(owner);
-        out[..c.1].copy_from_slice(&c.0[..c.1]);
-        len = c.1;
+        match base {
+            Some((b, bl)) => {
+                out[..bl].copy_from_slice(&b[..bl]);
+                len = bl;
+            }
+            None => {
+                let c = cwd(owner);
+                out[..c.1].copy_from_slice(&c.0[..c.1]);
+                len = c.1;
+            }
+        }
     }
     for comp in input.split(|&b| b == b'/') {
         match comp {
@@ -506,8 +543,9 @@ fn lookup_follow(
     input: &[u8],
     nofollow: bool,
     retain: bool,
+    base: Option<([u8; 32], usize)>,
 ) -> Result<(u32, Message, [u8; 32], usize), i64> {
-    let Some((mut abs, mut alen)) = resolve_path(owner, input) else {
+    let Some((mut abs, mut alen)) = resolve_path_at(owner, base, input) else {
         return Err(ENAMETOOLONG);
     };
     for _ in 0..9 {
@@ -574,16 +612,22 @@ fn do_open(from: u32, msg: &Message) -> i64 {
     if len == 32 {
         return ENAMETOOLONG;
     }
-    let (fs, mut r) = match lookup_follow(from, &path[..len], false, true) {
-        Ok((fs, r, _, _)) => (fs, r),
+    let base = fd_base(from, msg.corr);
+    let mut opath = ([0u8; 32], 0usize);
+    let (fs, mut r) = match lookup_follow(from, &path[..len], false, true, base) {
+        Ok((fs, r, abs, alen)) => {
+            opath = (abs, alen);
+            (fs, r)
+        }
         Err(e) => {
             // No existe. ¿O_CREAT? Que el FS lo haga nacer (cap. 21).
             if flags & O_CREAT == 0 {
                 return if e == -40 { e } else { ENOENT };
             }
-            let Some((abs, alen)) = resolve_path(from, &path[..len]) else {
+            let Some((abs, alen)) = resolve_path_at(from, base, &path[..len]) else {
                 return ENAMETOOLONG;
             };
+            opath = (abs, alen);
             let (fs, sub) = route(&abs[..alen]);
             let mut cr = Message::new(tag::FCREATE);
             cr.put_bytes(sub);
@@ -605,6 +649,8 @@ fn do_open(from: u32, msg: &Message) -> i64 {
     let node = Node::Fs { fs, id: r.data[0], size: r.data[1], is_dir: r.data[2] != 0 };
     let Some(of) = of_alloc(node) else { return ENFILE };
     ofs()[of].flags = flags as u32; // la verdad para F_GETFL (cap. 38)
+    ofs()[of].path = opath.0; // la base de la familia *at() (cap. 40)
+    ofs()[of].plen = opath.1 as u8;
     proc_fds(from)[fd] = of as u8;
     fd as i64
 }
@@ -612,9 +658,9 @@ fn do_open(from: u32, msg: &Message) -> i64 {
 /// El stash de PATH_ARG (cap. 38): la primera ruta de una operación de
 /// dos (rename, link, symlink), guardada por dueño hasta que llegue el
 /// verbo con la segunda. Una sola, sin colas: el puente serializa.
-static mut STASH: [([u8; 32], usize); NPROC] = [([0; 32], 0); NPROC];
+static mut STASH: [([u8; 32], usize, u64); NPROC] = [([0; 32], 0, 0); NPROC];
 
-fn stash(owner: u32) -> &'static mut ([u8; 32], usize) {
+fn stash(owner: u32) -> &'static mut ([u8; 32], usize, u64) {
     unsafe { &mut (*core::ptr::addr_of_mut!(STASH))[owner as usize % NPROC] }
 }
 
@@ -897,12 +943,14 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.tag = if is_unlink { tag::UNLINK_R } else { tag::MKDIR_R };
                 let mut path = [0u8; 32];
                 let len = msg.get_bytes(&mut path);
-                reply.data[0] = (match resolve_path(from, &path[..len]) {
+                let base = fd_base(from, msg.corr);
+                reply.data[0] = (match resolve_path_at(from, base, &path[..len]) {
                     None => ENAMETOOLONG,
                     Some((abs, alen)) => {
                         let (fs, sub) = route(&abs[..alen]);
                         let mut fwd =
                             Message::new(if is_unlink { tag::FUNLINK } else { tag::FMKDIR });
+                        fwd.data[0] = msg.data[0]; // 1 = rmdir (cap. 40)
                         fwd.put_bytes(sub);
                         match fs_call(fs, &fwd) {
                             Some(r) => r.data[0] as i64,
@@ -917,7 +965,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.tag = tag::CHDIR_R;
                 let mut path = [0u8; 32];
                 let len = msg.get_bytes(&mut path);
-                reply.data[0] = (match lookup_follow(from, &path[..len], false, false) {
+                reply.data[0] = (match lookup_follow(from, &path[..len], false, false, None) {
                     Ok((_, r, abs, alen)) if r.data[2] == 1 => {
                         // El cwd se guarda ya RESUELTO: un cd a través de
                         // un symlink aterriza en el destino real.
@@ -1230,14 +1278,19 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 if msg.data[1] != 0 {
                     let mut path = [0u8; 32];
                     let len = msg.get_bytes(&mut path);
-                    match lookup_follow(from, &path[..len], msg.data[0] & 1 != 0, false) {
-                        Ok((_, r, _, _)) => {
+                    match lookup_follow(from, &path[..len], msg.data[0] & 1 != 0, false, fd_base(from, msg.corr)) {
+                        Ok((fs, r, _, _)) => {
                             reply.data[0] = r.data[1]; // tamaño
                             reply.data[1] = match r.data[2] {
                                 1 => 0o040755, // directorio
                                 2 => 0o120777, // symlink (S_IFLNK)
                                 _ => 0o100755,
                             };
+                            // st_ino y st_dev de verdad (cap. 40): du
+                            // deduplica por este par — con ceros creía
+                            // que todo el arbol era UN archivo.
+                            reply.data[2] = r.data[0];
+                            reply.data[3] = fs as u64;
                         }
                         Err(e) => {
                             reply.data[0] = e as u64;
@@ -1253,9 +1306,11 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                         reply.data[1] = 0o020620; // chardev: la consola
                     }
                     Res::Open(i) => match ofs()[i].node {
-                        Node::Fs { size, is_dir, .. } => {
+                        Node::Fs { size, is_dir, fs, id } => {
                             reply.data[0] = size;
                             reply.data[1] = if is_dir { 0o040755 } else { 0o100755 };
+                            reply.data[2] = id;
+                            reply.data[3] = fs as u64;
                         }
                         Node::PipeR(_) | Node::PipeW(_) => {
                             reply.data[0] = 0;
@@ -1278,20 +1333,25 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.tag = tag::PATH_ARG_R;
                 let s = stash(from);
                 s.1 = msg.get_bytes(&mut s.0);
+                s.2 = msg.corr; // el dirfd de la primera ruta (cap. 40)
                 reply.data[0] = 0;
             }
 
             tag::RENAME | tag::LINK => {
                 let is_rename = msg.tag == tag::RENAME;
                 reply.tag = if is_rename { tag::RENAME_R } else { tag::LINK_R };
-                let (first, flen) = *stash(from);
+                let (first, flen, fcorr) = *stash(from);
                 let mut second = [0u8; 32];
                 let slen = msg.get_bytes(&mut second);
                 reply.data[0] = (|| -> i64 {
-                    let Some((oabs, olen)) = resolve_path(from, &first[..flen]) else {
+                    let fbase = fd_base(from, fcorr);
+                    let sbase = fd_base(from, msg.corr);
+                    let Some((oabs, olen)) = resolve_path_at(from, fbase, &first[..flen])
+                    else {
                         return ENAMETOOLONG;
                     };
-                    let Some((nabs, nlen)) = resolve_path(from, &second[..slen]) else {
+                    let Some((nabs, nlen)) = resolve_path_at(from, sbase, &second[..slen])
+                    else {
                         return ENAMETOOLONG;
                     };
                     let (ofs_, osub) = route(&oabs[..olen]);
@@ -1318,11 +1378,13 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.tag = tag::SYMLINK_R;
                 // El stash trae la RUTA del enlace; los bytes, el DESTINO
                 // (que viaja tal cual: un symlink es solo una cadena).
-                let (link, llen) = *stash(from);
+                let (link, llen, lcorr) = *stash(from);
                 let mut target = [0u8; 32];
                 let tlen = msg.get_bytes(&mut target);
                 reply.data[0] = (|| -> i64 {
-                    let Some((abs, alen)) = resolve_path(from, &link[..llen]) else {
+                    let lbase = fd_base(from, lcorr);
+                    let Some((abs, alen)) = resolve_path_at(from, lbase, &link[..llen])
+                    else {
                         return ENAMETOOLONG;
                     };
                     let (fs, sub) = route(&abs[..alen]);
@@ -1344,7 +1406,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.tag = tag::READLINK_R;
                 let mut path = [0u8; 32];
                 let len = msg.get_bytes(&mut path);
-                match resolve_path(from, &path[..len]) {
+                match resolve_path_at(from, fd_base(from, msg.corr), &path[..len]) {
                     None => reply.data[0] = ENAMETOOLONG as u64,
                     Some((abs, alen)) => {
                         let (fs, sub) = route(&abs[..alen]);
@@ -1404,6 +1466,22 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                             Node::PipeR(_) | Node::PipeW(_) => 3,
                             Node::Free => EBADF,
                         },
+                        4 => {
+                            // fchdir (cap. 40): el cwd salta a la ruta
+                            // que este fd guardó al abrirse.
+                            match ofs()[i].node {
+                                Node::Fs { is_dir: true, .. } => {
+                                    let (p, pl) =
+                                        (ofs()[i].path, ofs()[i].plen as usize);
+                                    let c = cwd(from);
+                                    c.0[..pl].copy_from_slice(&p[..pl]);
+                                    c.1 = pl;
+                                    0
+                                }
+                                Node::Fs { .. } => -20, // ENOTDIR
+                                _ => EBADF,
+                            }
+                        }
                         _ => -22,
                     },
                     Res::Bad => EBADF,

@@ -963,6 +963,47 @@ impl Fs {
         0
     }
 
+    /// rmdir: solo si está vacío. Devolver el bloque y el inodo, restar
+    /// el link que el ".." del difunto le prestaba al padre, y un
+    /// directorio menos en el contador del grupo. El espejo exacto de
+    /// las cinco escrituras de mkdir (cap. 26).
+    fn rmdir(&self, path: &str) -> i64 {
+        let Some((ino, _, is_dir)) = self.lookup(path) else { return ENOENT };
+        if !is_dir {
+            return -20; // ENOTDIR
+        }
+        let Some(inode) = self.inode(ino) else { return EIO };
+        if self.dirent(&inode, 0).is_some() {
+            return -39; // ENOTEMPTY
+        }
+        let (dir, name) = match path.rfind('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => ("", path),
+        };
+        let Some((dino, _, true)) = self.lookup(dir) else { return ENOENT };
+        let Some(dinode) = self.inode(dino) else { return EIO };
+        if self.detach_dirent(&dinode, name).is_none() {
+            return ENOENT;
+        }
+        if !self.truncate(ino) {
+            return EIO;
+        }
+        let mut tomb = [0u8; 128];
+        tomb[20..24].copy_from_slice(&1_764_720_000u32.to_le_bytes()); // dtime
+        if !self.inode_write(ino, &tomb) || self.free_inode(ino).is_none() {
+            return EIO;
+        }
+        if let Some(mut pn) = self.inode(dino) {
+            let l = u16le(&pn, 26).saturating_sub(1);
+            pn[26..28].copy_from_slice(&l.to_le_bytes());
+            let _ = self.inode_write(dino, &pn);
+        }
+        if self.adjust_dirs(-1).is_none() {
+            return EIO;
+        }
+        0
+    }
+
     /// Resuelve una ruta relativa a la raíz.
     fn lookup(&self, path: &str) -> Option<(u64, u64, bool)> {
         let mut ino = ROOT_INO;
@@ -1134,6 +1175,7 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
                 let len = msg.get_bytes(&mut buf);
                 reply.tag = tag::FUNLINK_R;
                 reply.data[0] = (match core::str::from_utf8(&buf[..len]) {
+                    Ok(p) if msg.data[0] & 1 != 0 => fs.rmdir(p),
                     Ok(p) => fs.unlink(p),
                     Err(_) => -22,
                 }) as u64;

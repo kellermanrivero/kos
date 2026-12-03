@@ -115,7 +115,9 @@ pub const EPERM: i64 = -1;
 
 /// Donde vive la pila de todo programa (la comparten kernel y PEA).
 pub const STACK_TOP: u64 = 0x8000_0000;
-pub const STACK_PAGES: u64 = 16;
+// 512 KB: coreutils guarda buffers de un cuarto de MB EN LA PILA (su
+// wc murió 263 KB por debajo del tope con las 16 páginas de antes).
+pub const STACK_PAGES: u64 = 128;
 
 /// Identidades conocidas: los agentes del sistema viven en slots fijos,
 /// como los "well-known grains" de Orleans. El 0 es el idle del kernel.

@@ -14,7 +14,7 @@ use kernel::{cpio, ustack};
 
 /// Dónde ponemos la pila de cada agente/programa (crece hacia abajo).
 pub const STACK_TOP: u64 = 0x8000_0000;
-const STACK_PAGES: u64 = 64; // 256 KB: BFD recursa a gusto (cap. 37)
+const STACK_PAGES: u64 = 128; // 512 KB: BFD recursa, coreutils apila (cap. 40)
 
 /// El manifiesto: qué agente va en qué slot, y de qué archivo sale.
 const MANIFEST: &[(&str, usize)] = &[

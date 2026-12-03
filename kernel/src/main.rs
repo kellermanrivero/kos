@@ -89,6 +89,12 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
     let fdt = unsafe { Fdt::from_raw(dtb) }.expect("DTB inválido en x0");
     let hw = Hardware::discover(&fdt);
 
+    // La hora del mundo (cap. 40): el PL031 de virt cuenta segundos UNIX.
+    // Una sola lectura al arrancar — como leer el DTB, no un driver; el
+    // agente rtc de verdad (alarmas, ajuste) queda de ejercicio.
+    let rtc = unsafe { core::ptr::read_volatile(kernel::mm::pa_to_va(0x0901_0000) as *const u32) };
+    abi::RTC_EPOCH.store(rtc as u64, core::sync::atomic::Ordering::Relaxed);
+
     println!("[kernel] inventario de hardware (según el Device Tree):");
     println!("[kernel]   RAM    {:#x} + {} MB", hw.ram_base, hw.ram_size >> 20);
     println!("[kernel]   UART   {:#x} (irq {})", hw.uart_base, hw.uart_irq);

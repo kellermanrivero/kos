@@ -828,7 +828,8 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                         t_begin(T_UNLINKAT);
                         w32(OP_FID);
                         wstr(name);
-                        w32(0);
+                        // AT_REMOVEDIR: rmdir y unlink comparten verbo 9P.
+                        w32(if msg.data[0] & 1 != 0 { 0x200 } else { 0 });
                     } else {
                         t_begin(T_MKDIR);
                         w32(OP_FID);

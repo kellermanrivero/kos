@@ -42,5 +42,6 @@
 - [binutils entero: el examen sorpresa](cap37-binutils.md)
 - [La ventanilla POSIX completa: el caso ar](cap38-la-ventanilla-posix.md)
 - [tcc: un compilador de C dentro de K OS](cap39-tcc.md)
+- [coreutils: cien herramientas y tres jueces](cap40-coreutils.md)
 
 [Epílogo](epilogo.md)

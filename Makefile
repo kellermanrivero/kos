@@ -49,6 +49,7 @@ $(DISK):
 	python3 -c "import sys; sys.stdout.write('sectores que viajan por una cadena de grants\n' * 4500)" > target/diskroot/grande.txt
 	python3 -c "import sys; sys.stdout.write('la cache de bloques me recuerda\n' * 750)" > target/diskroot/mediano.txt
 	touch target/diskroot/silo.store target/diskroot/silo2.store
+	mkdir -p target/diskroot/tmp
 	$(MKE2FS) -q -F -b 1024 -t ext2 -d target/diskroot -I 128 $(DISK) 1m
 
 $(DISK2):

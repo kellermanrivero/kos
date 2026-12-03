@@ -91,6 +91,11 @@ const SYS_WAIT4: u64 = 260;
 pub static STRACE_ID: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+/// Segundos UNIX que el PL031 marcaba al arrancar (cap. 40): la base de
+/// CLOCK_REALTIME. Cero = máquina sin RTC, y `date` vive en 1970.
+pub static RTC_EPOCH: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// Despacho del puente. Devuelve el valor para x0 del llamador.
 pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
     let n = frame.x[8];
@@ -137,18 +142,19 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         SYS_PIPE2 => sys_pipe2(a0),
         SYS_DUP => sys_dup3(a0, u64::MAX),
         SYS_DUP3 => sys_dup3(a0, a1),
-        SYS_OPENAT => sys_openat(a1, a2),
+        SYS_OPENAT => sys_openat(a0, a1, a2),
         SYS_LSEEK => sys_lseek(a0, a1, a2),
         SYS_CHDIR => sys_chdir(a0),
-        SYS_MKDIRAT => sys_path_op(a1, tag::MKDIR),
-        SYS_UNLINKAT => sys_path_op(a1, tag::UNLINK),
+        SYS_MKDIRAT => sys_path_op(a0, a1, tag::MKDIR, 0),
+        // AT_REMOVEDIR (0x200): rmdir viaja por el mismo verbo (cap. 40).
+        SYS_UNLINKAT => sys_path_op(a0, a1, tag::UNLINK, (a2 >> 9) & 1),
         SYS_GETCWD => sys_getcwd(a0, a1),
         SYS_CLOSE => sys_close(a0),
         SYS_READ => sys_read(a0, a1, a2 as usize),
         SYS_GETDENTS64 => sys_getdents64(a0, a1, a2 as usize),
         SYS_FSTAT => sys_fstat(a0, a1),
-        SYS_NEWFSTATAT => sys_newfstatat(a1, a2, frame.x[3]),
-        SYS_FACCESSAT => sys_faccessat(a1),
+        SYS_NEWFSTATAT => sys_newfstatat(a0, a1, a2, frame.x[3]),
+        SYS_FACCESSAT => sys_faccessat(a0, a1),
         SYS_EXIT | SYS_EXIT_GROUP => {
             notify_exit(a0 & 0xff);
             task::exit_current();
@@ -166,10 +172,17 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         }
         113 => {
             // clock_gettime: el contador del timer dividido con cuidado.
+            // CLOCK_REALTIME (0) suma la época que el PL031 contó al
+            // arrancar (cap. 40): `date` dejó de vivir en 1970.
             let cnt = crate::cpu::read_sysreg!(cntpct_el0);
             let frq = crate::cpu::read_sysreg!(cntfrq_el0).max(1);
+            let base = if a0 == 0 {
+                RTC_EPOCH.load(core::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            };
             let mut ts = [0u8; 16];
-            ts[..8].copy_from_slice(&(cnt / frq).to_le_bytes());
+            ts[..8].copy_from_slice(&(base + cnt / frq).to_le_bytes());
             ts[8..].copy_from_slice(&((cnt % frq) * 1_000_000_000 / frq).to_le_bytes());
             copy_to_user(a1, &ts);
             0
@@ -181,10 +194,10 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         // --- La ventanilla POSIX completa (cap. 38) ----------------------
         25 => sys_fcntl(a0, a1, a2),
         29 => sys_ioctl(a0, a1, a2),
-        36 => sys_two_path(tag::SYMLINK, a2, a0), // symlinkat(destino, dirfd, enlace)
-        37 => sys_two_path(tag::LINK, a1, frame.x[3]), // linkat
-        38 | 276 => sys_two_path(tag::RENAME, a1, frame.x[3]), // renameat(2)
-        78 => sys_readlink(a1, a2, frame.x[3]), // readlinkat, ya de verdad
+        36 => sys_two_path(tag::SYMLINK, a1, a2, u64::MAX, a0), // symlinkat
+        37 => sys_two_path(tag::LINK, a0, a1, a2, frame.x[3]), // linkat
+        38 | 276 => sys_two_path(tag::RENAME, a0, a1, a2, frame.x[3]), // renameat(2)
+        78 => sys_readlink(a0, a1, a2, frame.x[3]), // readlinkat, ya de verdad
         46 => fd_ctl(a0, 2, a1),                // ftruncate
         67 => sys_pio(a0, a1, a2 as usize, frame.x[3], false), // pread64
         68 => sys_pio(a0, a1, a2 as usize, frame.x[3], true),  // pwrite64
@@ -200,6 +213,14 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         155 => task::current_id() as i64, // getpgid
         233 => 0, // madvise: gracias por el consejo
         216 => ENOSYS, // mremap: musl sabe vivir sin él (malloc+copy)
+
+        // --- lo que coreutils pregunta por cortesía (cap. 40) ------------
+        167 => 0,      // prctl: PR_SET_DUMPABLE y compañía — asentimos
+        223 => 0,      // fadvise64: gracias por la pista de lectura
+        291 => ENOSYS, // statx: que gnulib use el stat de toda la vida
+        8..=13 => -95, // *xattr: EOPNOTSUPP — aquí no hay atributos extendidos
+        71 | 285 => ENOSYS, // sendfile / copy_file_range: cp sabe copiar solo
+        50 => fd_ctl(a0, 4, 0), // fchdir: el VFS recuerda la ruta del fd
         165 => {
             // getrusage: nadie ha gastado nada (144 bytes de ceros).
             if a1 != 0 {
@@ -294,6 +315,17 @@ fn try_write_big(fd: u64, buf: u64, len: usize) -> Option<i64> {
 /// write(fd, buf, len) → mensajes WRITE al VFS, en trozos de 32 bytes —
 /// o, desde el cap. 15, por grant cuando el tramo es grande.
 fn sys_write(fd: u64, buf: u64, len: usize) -> i64 {
+    let r = sys_write_inner(fd, buf, len);
+    if r == -32 {
+        // EPIPE lleva compañera: SIGPIPE. El que escribe a una tubería
+        // sin lectores muere en silencio (cap. 40), como en UNIX de toda
+        // la vida — `yes | head -2` termina sin protestar.
+        let _ = crate::signal::post_current(13);
+    }
+    r
+}
+
+fn sys_write_inner(fd: u64, buf: u64, len: usize) -> i64 {
     let mut written = 0usize;
     let mut small_only = false; // la consola dijo "no": no insistir
     while written < len {
@@ -451,13 +483,14 @@ fn rpc_abort(server: usize) -> Message {
 /// openat(dirfd, path, flags): la ruta viaja tal cual — absoluta o
 /// relativa, el cwd lo conoce el VFS (cap. 16), no nosotros. Los flags
 /// (O_CREAT, O_TRUNC) viajan en data[0] desde el cap. 21.
-fn sys_openat(path_va: u64, flags: u64) -> i64 {
+fn sys_openat(dirfd: u64, path_va: u64, flags: u64) -> i64 {
     let (buf, len) = match read_cstr(path_va) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let mut msg = Message::new(tag::OPEN);
     msg.data[0] = flags;
+    msg.corr = dirfd_corr(dirfd);
     msg.put_bytes(&buf[..len]);
     let r = vfs_rpc(msg);
     r.data[0] as i64
@@ -473,12 +506,14 @@ fn sys_lseek(fd: u64, off: u64, whence: u64) -> i64 {
 }
 
 /// mkdirat/unlinkat: una ruta y un verbo; el VFS hace el resto (cap. 26).
-fn sys_path_op(path_va: u64, op: u32) -> i64 {
+fn sys_path_op(dirfd: u64, path_va: u64, op: u32, flag: u64) -> i64 {
     let (buf, len) = match read_cstr(path_va) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let mut msg = Message::new(op);
+    msg.data[0] = flag;
+    msg.corr = dirfd_corr(dirfd);
     msg.put_bytes(&buf[..len]);
     vfs_rpc(msg).data[0] as i64
 }
@@ -514,6 +549,18 @@ fn sys_close(fd: u64) -> i64 {
 }
 
 // --- La ventanilla POSIX completa (cap. 38) ------------------------------
+
+/// La familia *at() (cap. 40): el dirfd viaja al VFS en el corr del
+/// mensaje, como fd+1 (0 = AT_FDCWD = "usa el cwd"). musl pasa el int
+/// de 32 bits; los 32 altos del registro no son de fiar.
+fn dirfd_corr(fd: u64) -> u64 {
+    let d = fd as u32 as i32;
+    if d < 0 {
+        0 // AT_FDCWD (-100) y cualquier otra cosa negativa
+    } else {
+        d as u64 + 1
+    }
+}
 
 /// Control de fd en el VFS: F_GETFL (op 0), F_SETFL (1), ftruncate (2),
 /// y "¿qué clase de fd eres?" (3). Una sola ventanilla para todo.
@@ -559,7 +606,7 @@ fn sys_ioctl(fd: u64, cmd: u64, argp: u64) -> i64 {
 /// Las syscalls de dos rutas (rename, link, symlink) no caben en un
 /// mensaje de 64 bytes: la primera ruta viaja en un PATH_ARG previo y el
 /// VFS la guarda por dueño; el verbo llega después con la segunda.
-fn sys_two_path(op: u32, first_va: u64, second_va: u64) -> i64 {
+fn sys_two_path(op: u32, first_dirfd: u64, first_va: u64, second_dirfd: u64, second_va: u64) -> i64 {
     let (fb, fl) = match read_cstr(first_va) {
         Ok(v) => v,
         Err(e) => return e,
@@ -569,12 +616,14 @@ fn sys_two_path(op: u32, first_va: u64, second_va: u64) -> i64 {
         Err(e) => return e,
     };
     let mut stash = Message::new(tag::PATH_ARG);
+    stash.corr = dirfd_corr(first_dirfd); // cada ruta con su dirfd (cap. 40)
     stash.put_bytes(&fb[..fl]);
     let r = vfs_rpc(stash);
     if (r.data[0] as i64) < 0 {
         return r.data[0] as i64;
     }
     let mut verb = Message::new(op);
+    verb.corr = dirfd_corr(second_dirfd);
     verb.put_bytes(&sb[..sl]);
     vfs_rpc(verb).data[0] as i64
 }
@@ -582,12 +631,13 @@ fn sys_two_path(op: u32, first_va: u64, second_va: u64) -> i64 {
 /// readlinkat: la respuesta del VFS trae el destino inline (≤32 bytes,
 /// el mismo límite que las rutas de toda la casa). POSIX dice que NO se
 /// añade NUL y se devuelve la longitud copiada.
-fn sys_readlink(path_va: u64, buf: u64, size: u64) -> i64 {
+fn sys_readlink(dirfd: u64, path_va: u64, buf: u64, size: u64) -> i64 {
     let (pb, pl) = match read_cstr(path_va) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let mut msg = Message::new(tag::READLINK);
+    msg.corr = dirfd_corr(dirfd);
     msg.put_bytes(&pb[..pl]);
     let r = vfs_rpc(msg);
     let n = r.data[0] as i64;
@@ -788,12 +838,16 @@ fn sys_getdents64(fd: u64, dirp: u64, count: usize) -> i64 {
 }
 
 /// Construye un struct stat (layout aarch64) con lo poco que sabemos.
-fn write_stat(statbuf: u64, size: u64, mode: u64) {
+fn write_stat(statbuf: u64, size: u64, mode: u64, ino: u64, dev: u64) {
     let mut st = [0u8; 128];
+    st[0..8].copy_from_slice(&dev.to_le_bytes()); // st_dev: el agente FS
+    st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino: el id del FS
     st[16..20].copy_from_slice(&(mode as u32).to_le_bytes());
     st[20..24].copy_from_slice(&1u32.to_le_bytes()); // nlink
     st[48..56].copy_from_slice(&size.to_le_bytes());
     st[56..60].copy_from_slice(&4096u32.to_le_bytes()); // blksize
+    // st_blocks en sectores de 512: du suma ESTO, no st_size (cap. 40).
+    st[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
     copy_to_user(statbuf, &st);
 }
 
@@ -804,11 +858,11 @@ fn sys_fstat(fd: u64, statbuf: u64) -> i64 {
     if r.data[1] == u64::MAX {
         return r.data[0] as i64;
     }
-    write_stat(statbuf, r.data[0], r.data[1]);
+    write_stat(statbuf, r.data[0], r.data[1], r.data[2], r.data[3]);
     0
 }
 
-fn sys_newfstatat(path_va: u64, statbuf: u64, flags: u64) -> i64 {
+fn sys_newfstatat(dirfd: u64, path_va: u64, statbuf: u64, flags: u64) -> i64 {
     // lstat (cap. 38): con AT_SYMLINK_NOFOLLOW el stat va POR RUTA y el
     // VFS no sigue el symlink final — el open de abajo lo seguiría.
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -818,16 +872,17 @@ fn sys_newfstatat(path_va: u64, statbuf: u64, flags: u64) -> i64 {
             Err(e) => return e,
         };
         let mut msg = Message::new(tag::STAT);
+        msg.corr = dirfd_corr(dirfd);
         msg.put_bytes(&pb[..pl]); // bytes presentes = stat por ruta
         msg.data[0] = 1; // 1 = nofollow
         let r = vfs_rpc(msg);
         if r.data[1] == u64::MAX {
             return r.data[0] as i64;
         }
-        write_stat(statbuf, r.data[0], r.data[1]);
+        write_stat(statbuf, r.data[0], r.data[1], r.data[2], r.data[3]);
         return 0;
     }
-    let fd = sys_openat(path_va, 0);
+    let fd = sys_openat(dirfd, path_va, 0);
     if fd < 0 {
         return fd;
     }
@@ -836,8 +891,8 @@ fn sys_newfstatat(path_va: u64, statbuf: u64, flags: u64) -> i64 {
     r
 }
 
-fn sys_faccessat(path_va: u64) -> i64 {
-    let fd = sys_openat(path_va, 0);
+fn sys_faccessat(dirfd: u64, path_va: u64) -> i64 {
+    let fd = sys_openat(dirfd, path_va, 0);
     if fd < 0 {
         return fd;
     }
@@ -1019,7 +1074,13 @@ fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64) -> i64 {
     // AT_RANDOM dejó de ser el timer disfrazado (cap. 33).
     let random = random_seed();
     let (stack_img, sp) =
-        kernel::ustack::build(&args[..argc], &["TERM=vt100"], &random, crate::bootimg::STACK_TOP);
+        kernel::ustack::build(
+        &args[..argc],
+        // TMPDIR (cap. 40): tac y sort guardan sus temporales en el ext2.
+        &["TERM=vt100", "PATH=/bin", "TMPDIR=/disk/tmp"],
+        &random,
+        crate::bootimg::STACK_TOP,
+    );
     asp.write(sp, &stack_img);
 
     use kernel::mm::PAGE_SIZE;

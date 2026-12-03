@@ -143,10 +143,20 @@ fds vivos: `FFORGET` y retención), y el JIT de `-run` murió contra
 la tesis del cap. 32 — W+X sigue siendo irrepresentable, y eso
 también es una verificación.
 
+El 40 sentó al tribunal popular: **GNU coreutils entero** — un binario
+de 1.7 MB con cien nombres enlazados por symlinks, despachado por
+argv[0]. `ls -l` pinta flechas, `sha256sum` coincide con el Mac,
+`date` dice el día de hoy (el PL031 se lee al arrancar, como se lee
+el DTB), `du` suma 854K exactos y `yes | head` muere en el silencio
+del 141. Las facturas: la pila fija creció a 512 KB, la familia *at()
+aprendió dirfd de verdad (el VFS recuerda la ruta de cada fd), rmdir
+existió por fin, y st_ino dejó de ser cero — porque `du` deduplica
+por ese par y veía el árbol entero como un solo archivo.
+
 Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
 la curva de `syscalls` en silicio real (24), y la otra mitad del VM
 server — tablas de páginas y pagers en espacio de usuario, la tesis
-de MINIX con todas sus consecuencias. Cuarenta capítulos de
+de MINIX con todas sus consecuencias. Cuarenta y un capítulos de
 herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.
