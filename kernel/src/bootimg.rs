@@ -209,6 +209,24 @@ pub fn load_boot_agents(
         println!("[kernel] agente {} cargado de {} ({} bytes)", slot, path, entry.data.len());
     }
 
+    // El segundo silo (cap. 30): otra instancia más del mismo binario;
+    // x0 = 2 le dice que su almacén es silo2.store.
+    if let Some(entry) = cpio::find(initrd, "boot/silo") {
+        if let Some((asp, entry_va, _)) = build_image(entry.data) {
+            task::spawn_at(
+                kos_abi::agents::SILO2 as usize,
+                asp,
+                entry_va,
+                STACK_TOP,
+                2,
+                0,
+                0,
+                true,
+            );
+            println!("[kernel] agente {} cargado de boot/silo (segundo silo)", kos_abi::agents::SILO2);
+        }
+    }
+
     // El segundo disco (cap. 29): los MISMOS binarios, otra instancia.
     // Esa es la gracia del modelo: un driver es un agente, y un agente
     // se instancia las veces que haga falta.

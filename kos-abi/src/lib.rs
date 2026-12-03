@@ -114,6 +114,7 @@ pub mod agents {
     pub const NET: u32 = 8; // driver de red virtio-net + UDP/IP mínimo
     pub const BLK2: u32 = 9; // el MISMO binario blk, segundo disco (cap. 29)
     pub const EXT2B: u32 = 10; // el MISMO binario ext2, sobre el blk2
+    pub const SILO2: u32 = 11; // segundo silo: destino de migraciones (cap. 30)
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -316,6 +317,15 @@ pub mod tag {
     /// Los actores ping-*/pong-* se responden entre ellos por sus buzones.
     pub const SILO_CAST: u32 = 0x58;
     pub const SILO_CAST_R: u32 = 0x59;
+    /// Migrar (cap. 30): bytes=nombre, data[0]=silo destino. El origen
+    /// serializa, ofrece (SILO_TAKE) y borra al recibir el acuse.
+    /// → SILO_MIGRATE_R: data[0]=0 o -errno.
+    pub const SILO_MIGRATE: u32 = 0x5a;
+    pub const SILO_MIGRATE_R: u32 = 0x5b;
+    /// Silo→silo: "te ofrezco este actor". bytes=nombre, data[0]=estado,
+    /// corr=(abandonado<<63)|(reinicios<<32)|msgs. → data[0]=0 o -errno.
+    pub const SILO_TAKE: u32 = 0x5c;
+    pub const SILO_TAKE_R: u32 = 0x5d;
     /// Monitorizar (cap. 23): bytes = "vigía objetivo". Cuando el
     /// objetivo caiga, el vigía se entera (su contador de eventos sube)
     /// SIN morir. → SILO_MONITOR_R: data[0] = 0 o -errno.

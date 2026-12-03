@@ -219,6 +219,16 @@ fn silo_pump() {
 const REC: usize = 48;
 
 static mut STORE_FD: i64 = -2; // -2 = sin intentar, -1 = sin almacén
+/// 0 = el silo primero (silo.store); 2 = el segundo (silo2.store).
+static mut INSTANCE: u64 = 0;
+
+fn store_path() -> &'static [u8] {
+    if unsafe { core::ptr::addr_of!(INSTANCE).read() } == 2 {
+        b"/disk/silo2.store"
+    } else {
+        b"/disk/silo.store"
+    }
+}
 
 fn vfs_call(m: &Message) -> Option<Message> {
     let mut r = Message::new(0);
@@ -264,7 +274,7 @@ fn store_init() {
     }
     let mut open = Message::new(tag::OPEN);
     open.data[0] = 0x40; // O_CREAT: la primera vez también cuenta
-    open.put_bytes(b"/disk/silo.store");
+    open.put_bytes(store_path());
     let fd = match vfs_call(&open) {
         Some(r) => r.data[0] as i64,
         None => -1,
@@ -417,7 +427,8 @@ fn propagate_links(crashed: usize) {
 }
 
 #[no_mangle]
-pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
+pub extern "C" fn umain(instance: u64, _x1: u64) -> ! {
+    unsafe { core::ptr::addr_of_mut!(INSTANCE).write(instance) };
     let mut msg = Message::new(0);
     loop {
         let from = user::receive(ANY, &mut msg);
@@ -479,6 +490,86 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     }
                     None => -28,
                 }) as u64;
+            }
+
+            // ---- migración entre silos (cap. 30) -------------------------
+            tag::SILO_MIGRATE => {
+                store_init();
+                let mut name = [0u8; 32];
+                let nlen = msg.get_bytes(&mut name);
+                let dest = msg.data[0] as u32;
+                reply.tag = tag::SILO_MIGRATE_R;
+                reply.data[0] = (|| -> i64 {
+                    let Some(i) = actors()
+                        .iter()
+                        .position(|a| a.exists && &a.name[..a.name_len] == &name[..nlen.min(16)])
+                    else {
+                        return -2; // ENOENT: aquí no vive nadie con ese nombre
+                    };
+                    let a = actors()[i];
+                    // La oferta: el registro entero en un mensaje.
+                    let mut offer = Message::new(tag::SILO_TAKE);
+                    offer.data[0] = a.state;
+                    offer.corr = ((a.abandoned as u64) << 63)
+                        | ((a.restarts & 0xffff) << 32)
+                        | (a.msgs & 0xffff_ffff);
+                    offer.put_bytes(&a.name[..a.name_len]);
+                    let mut ack = Message::new(0);
+                    if user::call(dest, &offer, &mut ack) < 0
+                        || ack.tag != tag::SILO_TAKE_R
+                        || (ack.data[0] as i64) < 0
+                    {
+                        return -111; // ECONNREFUSED: el destino no lo acogió
+                    }
+                    // Acuse recibido: aquí ya no vive. Borrar fila, links,
+                    // monitores, y su registro del almacén.
+                    actors()[i] = NONE;
+                    for l in links().iter_mut() {
+                        if matches!(*l, Some((x, y)) if x == i || y == i) {
+                            *l = None;
+                        }
+                    }
+                    for m in monitors().iter_mut() {
+                        if matches!(*m, Some((x, y)) if x == i || y == i) {
+                            *m = None;
+                        }
+                    }
+                    store_save(i); // fila vacía: name_len 0 = tumba
+                    user::debug_print("[silo] actor emigrado: aqui ya no vive\n");
+                    0
+                })() as u64;
+            }
+
+            tag::SILO_TAKE => {
+                store_init();
+                let mut name = [0u8; 32];
+                let nlen = msg.get_bytes(&mut name);
+                reply.tag = tag::SILO_TAKE_R;
+                reply.data[0] = (|| -> i64 {
+                    let n = nlen.min(16);
+                    if actors()
+                        .iter()
+                        .any(|a| a.exists && &a.name[..a.name_len] == &name[..n])
+                    {
+                        return -17; // EEXIST: ya hay un vecino con ese nombre
+                    }
+                    let Some(slot) = actors().iter().position(|a| !a.exists) else {
+                        return -28;
+                    };
+                    let mut a = NONE;
+                    a.name[..n].copy_from_slice(&name[..n]);
+                    a.name_len = n;
+                    a.state = msg.data[0];
+                    a.msgs = msg.corr & 0xffff_ffff;
+                    a.restarts = (msg.corr >> 32) & 0xffff;
+                    a.abandoned = msg.corr >> 63 != 0;
+                    a.exists = true;
+                    a.active = false; // llega DORMIDO: puro Orleans
+                    actors()[slot] = a;
+                    store_save(slot);
+                    user::debug_print("[silo] actor inmigrante acogido (dormido)\n");
+                    0
+                })() as u64;
             }
 
             tag::SILO_LINK | tag::SILO_MONITOR => {

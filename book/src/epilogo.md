@@ -89,13 +89,21 @@ máquina), y ~~el grano fino medido~~ (cap. 24: −12% sin contención, y
 la lección de que a veces el cuello de botella vive en una capa que no
 es tuya).
 
-## La lista tercera
+## La lista tercera (ejecutada también, casi entera)
 
-Porque siempre hay una: retransmisión y RTT en TCP (22), borrar
-archivos y crear directorios (21), SA_RESTART (20), buzones por actor
-en el silo (23), la curva de `syscalls` en una placa ARM real (24), y
-los grandes pendientes de siempre — un VM server fuera del kernel,
-migración de actores entre silos, un segundo disco y un `mount` de
-verdad. El libro ya enseñó todas las herramientas que hacen falta.
+Porque siempre hay una — y los capítulos 25 a 30 la recorrieron:
+~~SA_RESTART~~ (25: rebobinar el svc), ~~borrar y crear directorios~~
+(26: el `+4` que separaba un ext2 de uno corrupto, cazado por el
+juez), ~~retransmisión y RTT~~ (27: debutó contra una red rota de
+verdad), ~~buzones por actor~~ (28: el DOWN por fin es un mensaje),
+~~segundo disco y mount de verdad~~ (29: montar es dar nombre), y
+~~migración de actores entre silos~~ (30: 48 bytes de mudanza).
+
+Quedan en pie, deliberadamente: la curva de `syscalls` en una placa
+ARM real (24 — requiere silicio que este libro no presume), y el VM
+server fuera del kernel — la última gran frontera de MINIX que
+nuestro kernel, con su memoria ya pequeña (COW, grants y poco más),
+deja como tesis de máster del lector. Y la pieza nueva que el cap. 30
+dejó señalada: el directorio de grains.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.
