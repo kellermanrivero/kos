@@ -39,6 +39,7 @@ const SYS_MPROTECT: u64 = 226;
 const ENOSYS: i64 = -38;
 const EFAULT: i64 = -14;
 const ENAMETOOLONG: i64 = -36;
+const EINTR: i64 = kos_abi::EINTR;
 
 /// Nombres para el log de "syscall desconocida": la herramienta número uno
 /// para traer musl a un kernel nuevo.
@@ -161,10 +162,12 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
 /// descriptores del muerto — sin esto, una tubería jamás daría EOF).
 /// Lo usan el exit() normal y la pena capital por fault.
 pub fn notify_exit(code: u64) {
+    // _raw: los avisos póstumos no pueden "interrumpirse por señal" —
+    // precisamente estamos muriendo, quizá POR una señal.
     let mut msg = Message::new(tag::PROC_EXIT);
     msg.data[0] = code;
-    let _ = ipc::ksend(agents::PEA as usize, msg);
-    let _ = ipc::ksend(agents::VFS as usize, Message::new(tag::FD_EXIT));
+    let _ = ipc::ksend_raw(agents::PEA as usize, msg);
+    let _ = ipc::ksend_raw(agents::VFS as usize, Message::new(tag::FD_EXIT));
 }
 
 /// Versiones públicas de las copias usuario⇄kernel (las usa signal.rs).
@@ -237,14 +240,14 @@ fn sys_write(fd: u64, buf: u64, len: usize) -> i64 {
         let mut msg = Message::new(tag::WRITE);
         msg.data[0] = fd;
         msg.put_bytes(&chunk[..chunk_len]);
-        let r = ipc::ksend(agents::VFS as usize, msg);
-        if r < 0 {
-            return r;
-        }
-        // Esperar la respuesta del VFS (y solo del VFS).
-        let reply = ipc::krecv(agents::VFS as u64);
+        let reply = vfs_rpc(msg);
         let result = reply.data[0] as i64;
         if reply.tag != tag::WRITE_R || result < 0 {
+            // Error — o EINTR de la danza de cancelación. Si ya hubo
+            // bytes, escritura PARCIAL (POSIX manda); si no, el error.
+            if written > 0 {
+                return written as i64;
+            }
             return if result < 0 { result } else { EFAULT };
         }
         written += chunk_len;
@@ -300,7 +303,8 @@ fn read_cstr(va: u64) -> Result<([u8; 32], usize), i64> {
     Err(ENAMETOOLONG)
 }
 
-/// RPC con el VFS en nombre del agente actual.
+/// RPC con el VFS en nombre del agente actual. Interrumpible: si una
+/// señal nos reclama a mitad de la espera, se cancela limpiamente.
 fn vfs_rpc(msg: Message) -> Message {
     let r = ipc::ksend(agents::VFS as usize, msg);
     if r < 0 {
@@ -308,7 +312,34 @@ fn vfs_rpc(msg: Message) -> Message {
         m.data[0] = r as u64;
         return m;
     }
-    ipc::krecv(agents::VFS as u64)
+    let reply = ipc::krecv(agents::VFS as u64);
+    if reply.tag == kos_abi::TAG_INTR {
+        return rpc_abort(agents::VFS as usize);
+    }
+    reply
+}
+
+/// La danza de cancelación (cap. 20). Una señal nos sacó de la espera,
+/// pero la petición sigue VIVA en el servidor (quizá aparcada). Se le
+/// manda RPC_ABORT y se drena hasta su acuse: por el FIFO del buzón,
+/// todo lo que llegue antes es la réplica rancia de la petición
+/// interrumpida. Y el giro elegante: si esa réplica llegó, la operación
+/// YA SE HIZO — se devuelve como si nada, y la señal espera su turno al
+/// salir del trap. Solo si no hay réplica se reporta -EINTR.
+fn rpc_abort(server: usize) -> Message {
+    let mut synthetic = Message::new(0);
+    synthetic.data[0] = EINTR as u64;
+    if ipc::ksend_raw(server, Message::new(tag::RPC_ABORT)) < 0 {
+        return synthetic;
+    }
+    let mut stale: Option<Message> = None;
+    loop {
+        let r = ipc::krecv_raw(server as u64);
+        if r.tag == tag::RPC_ABORT_R {
+            return stale.unwrap_or(synthetic);
+        }
+        stale = Some(r);
+    }
 }
 
 /// openat(dirfd, path, flags): la ruta viaja tal cual — absoluta o
@@ -393,7 +424,12 @@ fn sys_read(fd: u64, buf: u64, count: usize) -> i64 {
                     continue;
                 }
                 Some(0) => break, // EOF
-                Some(e) => return e,
+                Some(e) => {
+                    if total > 0 {
+                        break; // lectura parcial antes del error/EINTR
+                    }
+                    return e;
+                }
                 None => small_only = true,
             }
         }
@@ -403,6 +439,9 @@ fn sys_read(fd: u64, buf: u64, count: usize) -> i64 {
         msg.data[2] = want;
         let r = vfs_rpc(msg);
         if (r.data[0] as i64) < 0 {
+            if total > 0 {
+                break; // lectura parcial antes del error/EINTR
+            }
             return r.data[0] as i64;
         }
         let mut bytes = [0u8; 32];
@@ -496,7 +535,7 @@ fn sys_faccessat(path_va: u64) -> i64 {
     0
 }
 
-/// RPC con el PEA en nombre del agente actual.
+/// RPC con el PEA en nombre del agente actual (misma danza que el VFS).
 fn pea_rpc(msg: Message) -> Message {
     let r = ipc::ksend(agents::PEA as usize, msg);
     if r < 0 {
@@ -504,7 +543,11 @@ fn pea_rpc(msg: Message) -> Message {
         m.data[0] = r as u64;
         return m;
     }
-    ipc::krecv(agents::PEA as u64)
+    let reply = ipc::krecv(agents::PEA as u64);
+    if reply.tag == kos_abi::TAG_INTR {
+        return rpc_abort(agents::PEA as usize);
+    }
+    reply
 }
 
 /// fork, disfrazado de clone(SIGCHLD, 0, ...) como hace musl.
@@ -515,15 +558,16 @@ fn sys_fork(frame: &TrapFrame, child_stack: u64) -> i64 {
     }
     let child = task::fork_current(frame);
     // Contarle al PEA la paternidad (asíncrono; el PEA siempre escucha).
+    // _raw: el hijo YA existe — un EINTR a medias dejaría medio fork.
     let mut msg = Message::new(tag::PROC_BORN);
     msg.data[0] = child as u64;
-    let _ = ipc::ksend(agents::PEA as usize, msg);
+    let _ = ipc::ksend_raw(agents::PEA as usize, msg);
     // Y al VFS: el hijo hereda los descriptores del padre. El orden está
     // garantizado por el buzón FIFO: cualquier syscall posterior del hijo
     // llegará al VFS DESPUÉS de este aviso.
     let mut msg = Message::new(tag::FD_FORK);
     msg.data[0] = child as u64;
-    let _ = ipc::ksend(agents::VFS as usize, msg);
+    let _ = ipc::ksend_raw(agents::VFS as usize, msg);
     child as i64
 }
 

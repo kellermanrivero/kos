@@ -294,6 +294,19 @@ struct ProcFds {
 const PROC_NONE: ProcFds = ProcFds { fd: [FD_FREE; NFD], init: false };
 static mut PROCS: [ProcFds; NPROC] = [PROC_NONE; NPROC];
 
+/// Contabilidad de los reenvíos al tty (cap. 20): quién tiene una
+/// petición de consola en vuelo, y cuáles fueron canceladas por señal
+/// (su réplica, si llega, se tira — era para un pasado que ya no existe).
+static mut TTY_WAIT: [bool; NPROC] = [false; NPROC];
+static mut TTY_ABORTED: [bool; NPROC] = [false; NPROC];
+
+fn tty_wait() -> &'static mut [bool; NPROC] {
+    unsafe { &mut *core::ptr::addr_of_mut!(TTY_WAIT) }
+}
+fn tty_aborted() -> &'static mut [bool; NPROC] {
+    unsafe { &mut *core::ptr::addr_of_mut!(TTY_ABORTED) }
+}
+
 /// La tabla de fds de `owner`, creándola con la herencia implícita de
 /// siempre: 0, 1 y 2 son la consola.
 fn proc_fds(owner: u32) -> &'static mut [u8; NFD] {
@@ -505,10 +518,33 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             // ---- respuestas del tty: enrutarlas a quien esperaba --------
             tag::WRITE_R | tag::READ_R if from == agents::TTY => {
                 let requester = msg.corr as u32;
+                let idx = requester as usize % NPROC;
+                tty_wait()[idx] = false;
+                if tty_aborted()[idx] {
+                    // Réplica de una petición cancelada por señal: al vacío.
+                    tty_aborted()[idx] = false;
+                    continue;
+                }
                 let mut fwd = msg;
                 fwd.corr = 0;
                 user::send(requester, &fwd);
                 continue;
+            }
+
+            // ---- cancelación por señal (cap. 20) -------------------------
+            tag::RPC_ABORT => {
+                purge_parked(from);
+                let idx = from as usize % NPROC;
+                if tty_wait()[idx] {
+                    // La petición vive aparcada en el tty: marcarla muerta
+                    // y pedirle al tty que la olvide.
+                    tty_aborted()[idx] = true;
+                    let mut c = Message::new(tag::TTY_CANCEL);
+                    c.data[0] = from as u64;
+                    user::send(agents::TTY, &c);
+                }
+                reply.tag = tag::RPC_ABORT_R;
+                reply.data[0] = 0;
             }
 
             // ---- avisos del puente: herencia y defunción ----------------
@@ -533,6 +569,8 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
                 procs[from as usize % NPROC] = PROC_NONE;
                 *cwd(from) = ([0; 32], 0);
+                tty_wait()[from as usize % NPROC] = false;
+                tty_aborted()[from as usize % NPROC] = false;
                 // Purgar los fantasmas: peticiones aparcadas del difunto.
                 purge_parked(from);
                 let mut c = Message::new(tag::TTY_CANCEL);
@@ -713,6 +751,9 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             tag::WRITE => {
                 match resolve(from, msg.data[0]) {
                     Res::Console => {
+                        let idx = from as usize % NPROC;
+                        tty_wait()[idx] = true;
+                        tty_aborted()[idx] = false; // un abort viejo ya no aplica
                         let mut fwd = msg;
                         fwd.corr = from as u64;
                         user::send(agents::TTY, &fwd);
@@ -756,6 +797,9 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             tag::READ => {
                 match resolve(from, msg.data[0]) {
                     Res::Console => {
+                        let idx = from as usize % NPROC;
+                        tty_wait()[idx] = true;
+                        tty_aborted()[idx] = false;
                         let mut fwd = msg;
                         fwd.corr = from as u64;
                         user::send(agents::TTY, &fwd);

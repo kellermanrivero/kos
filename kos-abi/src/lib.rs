@@ -37,6 +37,10 @@ pub const ANY: u64 = u64::MAX;
 
 /// Tags reservados por el kernel.
 pub const TAG_NOTIFY: u32 = 0xFFFF_0001;
+/// Un receive bloqueado fue interrumpido por una señal (cap. 20): el
+/// kernel devuelve este mensaje sintético en lugar de correo real.
+pub const TAG_INTR: u32 = 0xFFFF_0002;
+pub const EINTR: i64 = -4;
 
 /// Números de syscall NATIVOS de K OS (rango 0x1000+, lejos de los de
 /// Linux que usa el puente POSIX).
@@ -160,6 +164,14 @@ pub mod tag {
     /// Del VFS al tty: el agente data[0] murió — olvida sus READ
     /// pendientes, o un fantasma se comerá la próxima línea tecleada.
     pub const TTY_CANCEL: u32 = 0x71;
+
+    // --- Cancelación de RPCs (cap. 20, EINTR) -----------------------------
+    /// "Olvida lo que te pedí": una señal interrumpió al remitente a
+    /// mitad de un RPC. El servidor purga lo aparcado del remitente y
+    /// contesta ABORT_R — y TODO lo que llegue antes de esa respuesta es
+    /// la réplica rancia de la petición interrumpida (gracias al FIFO).
+    pub const RPC_ABORT: u32 = 0x78;
+    pub const RPC_ABORT_R: u32 = 0x79;
 
     // --- Directorio actual (cap. 16) --------------------------------------
     /// chdir: bytes = ruta (absoluta o relativa al cwd del remitente).

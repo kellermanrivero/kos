@@ -22,5 +22,6 @@
 - [virtio-net: K OS sale a Internet](cap17-virtio-net.md)
 - [El silo adulto: ciclo de vida, links y rendición](cap18-el-silo-adulto.md)
 - [SMP: cuatro cores y un candado gigante](cap19-smp.md)
+- [EINTR: interrumpir sin dejar fantasmas](cap20-eintr.md)
 
 [Epílogo](epilogo.md)

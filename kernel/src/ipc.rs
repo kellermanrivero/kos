@@ -57,9 +57,19 @@ pub fn sys_send(dst: AgentId, msg_va: u64) -> i64 {
     ksend(dst, msg)
 }
 
-/// Núcleo de send, usable también por el kernel "en nombre de" el agente
-/// actual (el puente POSIX fabrica mensajes sin pasar por memoria de EL0).
-pub fn ksend(dst: AgentId, mut msg: Message) -> i64 {
+/// send normal: INTERRUMPIBLE por señales (cap. 20) — si hay que esperar
+/// buzón y llega una señal con algo que hacer, devuelve -EINTR sin enviar.
+pub fn ksend(dst: AgentId, msg: Message) -> i64 {
+    ksend_inner(dst, msg, true)
+}
+
+/// send del kernel para avisos que NO pueden fallar por una señal del
+/// remitente (PROC_BORN, FD_EXIT, cancelaciones...): nunca EINTR.
+pub fn ksend_raw(dst: AgentId, msg: Message) -> i64 {
+    ksend_inner(dst, msg, false)
+}
+
+fn ksend_inner(dst: AgentId, mut msg: Message, interruptible: bool) -> i64 {
     let src = task::current_id();
     msg.from = src as u32; // el kernel firma el remitente: no se falsifica
 
@@ -91,8 +101,12 @@ pub fn ksend(dst: AgentId, mut msg: Message) -> i64 {
             if pushed {
                 return 0;
             }
-            // Buzón lleno: a dormir hasta que el destino consuma.
-            table[src].as_mut().unwrap().state = State::SendBlocked(dst);
+            // Buzón lleno: ¿esperar, o nos reclama una señal?
+            let me = table[src].as_mut().unwrap();
+            if interruptible && crate::signal::pending_actionable(me) {
+                return kos_abi::EINTR;
+            }
+            me.state = State::SendBlocked(dst);
         }
         task::schedule();
     }
@@ -128,15 +142,33 @@ pub fn ksend_from(src: AgentId, dst: AgentId, mut msg: Message) -> i64 {
 }
 
 /// receive(filtro, &mut buf): notificaciones primero, luego mensajes.
+/// Con una señal accionable pendiente: -EINTR (los agentes del sistema
+/// son inmunes a señales, así que esto solo lo ven los procesos POSIX
+/// que usan la API nativa cruda, y ya comprueban < 0).
 pub fn sys_receive(filter: u64, buf_va: u64) -> i64 {
     let m = krecv(filter);
+    if m.tag == kos_abi::TAG_INTR {
+        return kos_abi::EINTR;
+    }
     let from = m.from;
     msg_to_user(buf_va, &m);
     from as i64
 }
 
-/// Núcleo de receive: bloquea al agente actual hasta tener mensaje.
+/// receive normal: INTERRUMPIBLE (cap. 20). Si hay que bloquearse y una
+/// señal con algo que hacer está pendiente, devuelve el mensaje
+/// sintético TAG_INTR en lugar de dormir.
 pub fn krecv(filter: u64) -> Message {
+    krecv_inner(filter, true)
+}
+
+/// receive del kernel para drenajes que DEBEN completarse (la danza de
+/// cancelación del puente): nunca se interrumpe.
+pub fn krecv_raw(filter: u64) -> Message {
+    krecv_inner(filter, false)
+}
+
+fn krecv_inner(filter: u64, interruptible: bool) -> Message {
     let me = task::current_id();
     loop {
         let got: Option<Message> = {
@@ -153,6 +185,10 @@ pub fn krecv(filter: u64) -> Message {
                     a.mbox.iter().position(|m| filter_accepts(filter, m.from))
                 {
                     (a.mbox.remove(idx), true)
+                } else if interruptible && crate::signal::pending_actionable(a) {
+                    let mut m = Message::new(kos_abi::TAG_INTR);
+                    m.from = FROM_KERNEL;
+                    (Some(m), false)
                 } else {
                     a.state = State::RecvBlocked(filter);
                     (None, false)

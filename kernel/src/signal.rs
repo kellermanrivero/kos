@@ -36,6 +36,22 @@ fn default_ignores(sig: u64) -> bool {
 /// El marco de señal en la pila del usuario: contexto completo.
 const BLOB: usize = core::mem::size_of::<TrapFrame>() + core::mem::size_of::<FpState>();
 
+/// ¿Tiene este agente alguna señal pendiente QUE VAYA A HACER ALGO?
+/// (handler registrado, o acción por defecto letal). Las ignoradas no
+/// justifican interrumpir un receive (cap. 20).
+pub fn pending_actionable(a: &crate::task::Agent) -> bool {
+    let mut p = a.sig_pending;
+    while p != 0 {
+        let sig = p.trailing_zeros() as u64;
+        p &= p - 1;
+        let h = a.sig_handlers[sig as usize];
+        if h > 1 || sig == SIGKILL || (h == 0 && !default_ignores(sig)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// kill(pid, sig) — también tkill/tgkill: aquí pid == AgentId.
 pub fn sys_kill(pid: u64, sig: u64) -> i64 {
     post(pid as usize, sig)
@@ -84,6 +100,15 @@ pub fn post(slot: usize, sig: u64) -> i64 {
     // pendiente y su propio trap (≤ un tick) ejecutará la sentencia.
     if fatal && slot != cur && !running {
         task::kill_agent(slot, 128 + sig);
+    } else if !fatal && slot != cur {
+        // Señal con handler para alguien bloqueado en el kernel: hay que
+        // despertarlo para que su receive devuelva EINTR (cap. 20).
+        let table = agents();
+        if let Some(a) = table[slot].as_mut() {
+            if matches!(a.state, State::RecvBlocked(_) | State::SendBlocked(_)) {
+                a.state = State::Ready;
+            }
+        }
     }
     // Si la víctima soy yo, deliver_pending() me ajusticia al salir del trap.
     0

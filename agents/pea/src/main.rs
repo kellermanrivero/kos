@@ -184,6 +184,15 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 }
             }
 
+            // Cancelación por señal (cap. 20): el que esperaba en wait4
+            // fue interrumpido — olvidar su espera y acusar recibo.
+            tag::RPC_ABORT => {
+                waiting()[from as usize % MAX] = false;
+                let mut r = Message::new(tag::RPC_ABORT_R);
+                r.corr = msg.corr;
+                user::send(from, &r);
+            }
+
             tag::PROC_PPID => {
                 let mut r = Message::new(tag::PROC_PPID_R);
                 r.data[0] = parent().get(from as usize).copied().unwrap_or(0) as u64;
