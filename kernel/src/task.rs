@@ -74,6 +74,11 @@ pub struct Agent {
     pub sig_handlers: Box<[u64; 64]>,
     /// Grants vigentes (cap. 15): permisos de copia sobre mi memoria.
     pub grants: [Option<crate::grant::Grant>; MAX_GRANTS_PER],
+    /// Lock de memoria (cap. 24): serializa las mutaciones del aspace
+    /// que pueden venir de OTRO core — el break_cow sin BKL del dueño
+    /// contra el gcopy de un tercero. Orden pactado: BKL → mm → SHARED
+    /// → FRAMES (el fast path entra en mm sin BKL y jamás lo toma luego).
+    pub mm: crate::sync::SpinLock<()>,
     /// VA (kernel) de la base de la pila de kernel, para liberarla un día.
     kstack_pa: u64,
 }
@@ -179,6 +184,7 @@ pub fn init_idle() {
         sig_pending: 0,
         sig_handlers: Box::new([0; 64]),
         grants: [None; MAX_GRANTS_PER],
+        mm: crate::sync::SpinLock::new(()),
         kstack_pa: 0,
         }));
     }
@@ -244,6 +250,7 @@ pub fn spawn_at(
         sig_pending: 0,
         sig_handlers: Box::new([0; 64]),
         grants: [None; MAX_GRANTS_PER],
+        mm: crate::sync::SpinLock::new(()),
         kstack_pa,
     }));
     slot
@@ -310,6 +317,7 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
         // Los grants son transitorios (viven dentro de una syscall):
         // el hijo no hereda ninguno.
         grants: [None; MAX_GRANTS_PER],
+        mm: crate::sync::SpinLock::new(()),
         kstack_pa,
     }));
     slot
@@ -468,6 +476,22 @@ pub fn sys_reap(slot: u64) -> i64 {
             0
         }
         _ => kos_abi::EINVAL, // vivo o inexistente: no se cosecha
+    }
+}
+
+/// COW por el carril rápido (cap. 24): SIN el candado gigante. Es
+/// seguro porque el agente está Running en ESTE core (nadie muta su
+/// Agent: kill se difiere en Running, reap exige Dead), y su aspace
+/// solo puede tocarlo desde fuera un gcopy — que toma este mismo
+/// lock de memoria.
+pub fn try_cow_fast(far: u64) -> bool {
+    let cur = current_id();
+    let table = agents();
+    let Some(a) = table[cur].as_mut() else { return false };
+    let _mm = a.mm.lock();
+    match a.aspace.as_mut() {
+        Some(asp) => asp.break_cow(far),
+        None => false,
     }
 }
 

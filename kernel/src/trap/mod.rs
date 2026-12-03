@@ -72,11 +72,47 @@ fn dump_sync(frame: &TrapFrame, from: &str) -> ! {
 /// viaja con la CPU a través de los cambios de contexto: quien sale a
 /// EL0 lo suelta (el drop del guard de SU entrada), y la CPU queda en
 /// kernel-con-lock desde la excepción hasta el eret.
+/// El carril rápido (cap. 24): true = grano fino activado. Ponerlo en
+/// false devuelve el kernel al candado gigante puro — así se midió el
+/// "antes" del capítulo.
+const FINE_GRAINED: bool = true;
+
 #[no_mangle]
 extern "C" fn trap_handler(frame: &mut TrapFrame, kind: u64) {
+    // Carril rápido (cap. 24): lo que no toca estado compartido no paga
+    // el candado gigante. Sin señales ni resched aquí: el siguiente tick
+    // (un camino lento) se ocupa — a lo sumo 10 ms de retraso.
+    if FINE_GRAINED && kind == K_EL0_SYNC && fast_path(frame) {
+        return;
+    }
     crate::bkl_acquire();
     dispatch(frame, kind);
     crate::bkl_release();
+}
+
+fn fast_path(frame: &mut TrapFrame) -> bool {
+    let esr = read_sysreg!(esr_el1);
+    match (esr >> 26) & 0x3f {
+        0x15 => fast_syscall(frame),
+        // Fault COW de escritura: el carril estrella. Sin BKL — solo el
+        // lock de memoria del propio agente (contra gcopy ajenos).
+        0x24 if esr & (1 << 6) != 0 && (0x0d..=0x0f).contains(&(esr & 0x3f)) => {
+            crate::task::try_cow_fast(read_sysreg!(far_el1))
+        }
+        _ => false,
+    }
+}
+
+/// Syscalls "puras": registros y estado por-CPU, nada compartido.
+fn fast_syscall(frame: &mut TrapFrame) -> bool {
+    let r: i64 = match frame.x[8] {
+        172 | 178 | 96 => crate::task::current_id() as i64, // getpid/gettid/set_tid
+        25 | 29 | 135 | 215 | 226 => 0, // stubs que asienten (fcntl/ioctl/...)
+        n if n == kos_abi::sys::MEM_INFO => crate::FRAMES.lock().free_count() as i64,
+        _ => return false,
+    };
+    frame.x[0] = r as u64;
+    true
 }
 
 fn dispatch(frame: &mut TrapFrame, kind: u64) {

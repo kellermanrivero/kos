@@ -26,5 +26,6 @@
 - [La escritura: el disco deja de ser un museo](cap21-la-escritura.md)
 - [TCP: el apretón de manos con el mundo](cap22-tcp.md)
 - [Actores inmortales: monitores y el almacén de disco](cap23-actores-inmortales.md)
+- [Grano fino: desmontar el candado... y medir](cap24-grano-fino.md)
 
 [Epílogo](epilogo.md)

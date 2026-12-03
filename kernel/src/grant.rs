@@ -175,6 +175,22 @@ pub fn sys_gcopy(owner: u64, id: u64, goff: u64, local_va: u64, len: u64, flags:
         return EINVAL;
     };
 
+    // Locks de memoria de ambos extremos (cap. 24), en orden por id: el
+    // dueño del grant puede estar rompiendo COW en su core SIN el candado
+    // gigante, y este lock es el único acuerdo entre ambos caminos.
+    let (lo, hi) = (me.min(towner), me.max(towner));
+    let (mm_lo, mm_hi) = {
+        let table = agents();
+        (
+            &table[lo].as_ref().unwrap().mm as *const crate::sync::SpinLock<()>,
+            &table[hi].as_ref().unwrap().mm as *const crate::sync::SpinLock<()>,
+        )
+    };
+    // SAFETY: ambos Agent viven mientras sostenemos el BKL (kill de un
+    // Running se difiere; reap exige Dead).
+    let _g_lo = unsafe { &*mm_lo }.lock();
+    let _g_hi = (hi != lo).then(|| unsafe { &*mm_hi }.lock());
+
     let mut buf = [0u8; 1024];
     let mut done = 0u64;
     while done < len {

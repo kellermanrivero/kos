@@ -77,14 +77,25 @@ el agente recién nacido que salía a EL0 con el candado gigante puesto,
 congelando los cuatro cores con su primer syscall (19). Ningún manual
 los cuenta; todos los sistemas reales los tienen.
 
-## La lista nueva
+## La lista nueva (también ejecutada)
 
-Pagar deudas genera deudas nuevas — más pequeñas, mejor acotadas, cada
-una confesada en su capítulo. Para quien quiera seguir: EINTR (que las
-señales interrumpan syscalls, 14), la escritura en los FS y un caché de
-bloques (15), TCP sobre el agente net (17), los `monitor` de Erlang y
-un almacén de actores externo al silo (18), y la noble tarea de
-sustituir el candado gigante por locks de grano fino — y MEDIR cuánto
-importa (19).
+Pagar deudas generó deudas nuevas — y los capítulos 20 a 24 también las
+ejecutaron, una a una: ~~EINTR~~ (cap. 20: la danza de cancelación, sin
+fantasmas ni bytes duplicados), ~~la escritura y el caché de bloques~~
+(cap. 21: bitmaps, inodos nuevos, truncado real — con e2fsck de juez),
+~~TCP~~ (cap. 22: un Apache de verdad contestó 200 OK), ~~monitores y
+el almacén externo~~ (cap. 23: un actor que sobrevive al apagado de la
+máquina), y ~~el grano fino medido~~ (cap. 24: −12% sin contención, y
+la lección de que a veces el cuello de botella vive en una capa que no
+es tuya).
+
+## La lista tercera
+
+Porque siempre hay una: retransmisión y RTT en TCP (22), borrar
+archivos y crear directorios (21), SA_RESTART (20), buzones por actor
+en el silo (23), la curva de `syscalls` en una placa ARM real (24), y
+los grandes pendientes de siempre — un VM server fuera del kernel,
+migración de actores entre silos, un segundo disco y un `mount` de
+verdad. El libro ya enseñó todas las herramientas que hacen falta.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

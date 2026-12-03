@@ -9,6 +9,7 @@
  * mem_info (syscall nativa 0x1030) devuelve los marcos libres del kernel. */
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -27,12 +28,16 @@ int main(void) {
     pid_t pid = fork();
     if (pid == 0) {
         long tras_fork = marcos();
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         for (int i = 0; i < NPAG; i++)
             buf[i * 4096] = 'B'; /* una escritura por pagina: NPAG faults */
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long us = (t1.tv_sec - t0.tv_sec) * 1000000 + (t1.tv_nsec - t0.tv_nsec) / 1000;
         long tras_escribir = marcos();
-        printf("cow: el fork costo %ld marcos; escribir %d paginas costo %ld\n",
-               antes - tras_fork, NPAG, tras_fork - tras_escribir);
-        fflush(stdout); /* _exit no vacia los buffers de stdio */
+        fprintf(stderr,
+                "cow: el fork costo %ld marcos; escribir %d paginas costo %ld (%ld us)\n",
+                antes - tras_fork, NPAG, tras_fork - tras_escribir, us);
         _exit(0);
     }
     waitpid(pid, 0, 0);
