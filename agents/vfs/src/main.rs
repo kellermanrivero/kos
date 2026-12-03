@@ -277,7 +277,15 @@ fn of_unref(idx: usize) {
             pipes()[pi].writers -= 1;
             pump(pi);
         }
-        _ => {}
+        Node::Fs { fs, id, .. } => {
+            // El último fd se fue: el FS puede olvidar este id (cap. 39).
+            // A ext2 le da igual (sus ids son inodos, eternos); al ninep
+            // le va la vida: sus ids son slots de una tabla finita.
+            let mut f = Message::new(tag::FFORGET);
+            f.data[0] = id;
+            let _ = fs_call(fs, &f);
+        }
+        Node::Free => {}
     }
 }
 
@@ -497,6 +505,7 @@ fn lookup_follow(
     owner: u32,
     input: &[u8],
     nofollow: bool,
+    retain: bool,
 ) -> Result<(u32, Message, [u8; 32], usize), i64> {
     let Some((mut abs, mut alen)) = resolve_path(owner, input) else {
         return Err(ENAMETOOLONG);
@@ -511,6 +520,15 @@ fn lookup_follow(
             return Err(r.data[0] as i64);
         }
         if r.data[2] != 2 || nofollow {
+            // Nodo final. Si acabará en un fd, segunda pasada con el bit
+            // de retención (cap. 39): solo el destino se retiene, nunca
+            // los symlinks intermedios del camino.
+            if retain {
+                let mut rt = Message::new(tag::LOOKUP);
+                rt.data[0] = 1 | 2;
+                rt.put_bytes(sub);
+                let _ = fs_call(fs, &rt);
+            }
             return Ok((fs, r, abs, alen));
         }
         // Es un symlink y hay que seguirlo: leer el destino...
@@ -556,7 +574,7 @@ fn do_open(from: u32, msg: &Message) -> i64 {
     if len == 32 {
         return ENAMETOOLONG;
     }
-    let (fs, mut r) = match lookup_follow(from, &path[..len], false) {
+    let (fs, mut r) = match lookup_follow(from, &path[..len], false, true) {
         Ok((fs, r, _, _)) => (fs, r),
         Err(e) => {
             // No existe. ¿O_CREAT? Que el FS lo haga nacer (cap. 21).
@@ -899,7 +917,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.tag = tag::CHDIR_R;
                 let mut path = [0u8; 32];
                 let len = msg.get_bytes(&mut path);
-                reply.data[0] = (match lookup_follow(from, &path[..len], false) {
+                reply.data[0] = (match lookup_follow(from, &path[..len], false, false) {
                     Ok((_, r, abs, alen)) if r.data[2] == 1 => {
                         // El cwd se guarda ya RESUELTO: un cd a través de
                         // un symlink aterriza en el destino real.
@@ -1212,7 +1230,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 if msg.data[1] != 0 {
                     let mut path = [0u8; 32];
                     let len = msg.get_bytes(&mut path);
-                    match lookup_follow(from, &path[..len], msg.data[0] & 1 != 0) {
+                    match lookup_follow(from, &path[..len], msg.data[0] & 1 != 0, false) {
                         Ok((_, r, _, _)) => {
                             reply.data[0] = r.data[1]; // tamaño
                             reply.data[1] = match r.data[2] {

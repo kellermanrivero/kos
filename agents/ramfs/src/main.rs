@@ -146,6 +146,9 @@ pub extern "C" fn umain(initrd_va: u64, initrd_len: u64) -> ! {
             tag::PATH_ARG => {
                 reply.tag = tag::PATH_ARG_R; // se acepta... para rechazar el verbo
             }
+            tag::FFORGET => {
+                reply.tag = tag::FFORGET_R; // ids del cpio: eternos tambien
+            }
             tag::FWRITE | tag::FWRITE_BIG | tag::FTRUNC | tag::FCREATE
             | tag::FUNLINK | tag::FMKDIR
             | tag::FRENAME | tag::FSYMLINK | tag::FLINK => {

@@ -470,6 +470,13 @@ pub mod tag {
     /// (→ 0 consola, 1 archivo, 2 directorio, 3 tubería).
     pub const FD_CTL: u32 = 0xca;
     pub const FD_CTL_R: u32 = 0xcb;
+
+    // La deuda del fid cache vence (cap. 39): un FS que fabrica sus ids
+    // (ninep) necesita saber cuáles siguen EN USO para no reciclarlos.
+    // LOOKUP data[0] bit 1 (valor 2) = "retener este id: habrá un fd".
+    /// El último fd del id se cerró: el FS puede olvidarlo. data[0]=id.
+    pub const FFORGET: u32 = 0xce;
+    pub const FFORGET_R: u32 = 0xcf;
 }
 
 impl Message {

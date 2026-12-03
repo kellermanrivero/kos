@@ -1158,6 +1158,11 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
                     None => reply.put_bytes(&[]),
                 }
             }
+            tag::FFORGET => {
+                // Nuestros ids son numeros de inodo: eternos. Asentimos.
+                reply.tag = tag::FFORGET_R;
+            }
+
             // ---- la ventanilla POSIX completa (cap. 38) ------------------
             tag::PATH_ARG => {
                 reply.tag = tag::PATH_ARG_R;

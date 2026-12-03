@@ -41,5 +41,6 @@
 - [9P: el protocolo que llegó treinta años antes](cap36-9p.md)
 - [binutils entero: el examen sorpresa](cap37-binutils.md)
 - [La ventanilla POSIX completa: el caso ar](cap38-la-ventanilla-posix.md)
+- [tcc: un compilador de C dentro de K OS](cap39-tcc.md)
 
 [Epílogo](epilogo.md)

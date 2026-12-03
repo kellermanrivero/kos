@@ -98,7 +98,7 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
     let traced = STRACE_ID.load(core::sync::atomic::Ordering::Relaxed)
         == task::current_id() as u64;
     let r = linux_syscall_inner(frame, n, a0, a1, a2);
-    if traced && n != 64 && n != 63 {
+    if traced && n != 64 {
         // Para las syscalls con ruta (openat 56, newfstatat 79, unlinkat 35,
         // faccessat 48, readlinkat 78), el segundo argumento es la ruta.
         let path_va = match n {
@@ -199,6 +199,7 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         154 | 158 => 0,         // setpgid / getgroups
         155 => task::current_id() as i64, // getpgid
         233 => 0, // madvise: gracias por el consejo
+        216 => ENOSYS, // mremap: musl sabe vivir sin él (malloc+copy)
         165 => {
             // getrusage: nadie ha gastado nada (144 bytes de ceros).
             if a1 != 0 {

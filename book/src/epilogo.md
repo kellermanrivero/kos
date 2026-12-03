@@ -134,10 +134,19 @@ rename, enlaces duros, pread, O_APPEND, un nanosleep que duerme de
 verdad — y **once de once**: `ar` crea la biblioteca, `ld -lhola` la
 enlaza, el binario corre.
 
+Y el 39 cruzó la frontera que faltaba: **K OS compila**. tcc — 258 KB
+de compilador — corre dentro, pasa el examen posix compilado por él
+mismo, y se autocompila hasta el punto fijo: tcc3 y tcc4, nacidos
+ambos dentro de K OS, son idénticos bit a bit. Por el camino venció
+la deuda del fid cache del cap. 36 (la tabla que reciclaba ids con
+fds vivos: `FFORGET` y retención), y el JIT de `-run` murió contra
+la tesis del cap. 32 — W+X sigue siendo irrepresentable, y eso
+también es una verificación.
+
 Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
 la curva de `syscalls` en silicio real (24), y la otra mitad del VM
 server — tablas de páginas y pagers en espacio de usuario, la tesis
-de MINIX con todas sus consecuencias. Treinta y nueve capítulos de
+de MINIX con todas sus consecuencias. Cuarenta capítulos de
 herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

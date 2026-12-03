@@ -83,6 +83,7 @@ const T_RENAMEAT: u8 = 74;
 const R_LERROR: u8 = 7; // ecode[4]: un errno de Linux, tal cual
 
 const NOFID: u32 = 0xffff_ffff;
+const NSLOTS: usize = 80; // slots de ruta: > MAX_OF del VFS (64)
 const ROOT_FID: u32 = 0; // attacheado para siempre
 const OP_FID: u32 = 1; // el fid de usar y tirar de cada operación
 const OP_FID2: u32 = 2; // el segundo, para las operaciones de dos rutas
@@ -166,8 +167,12 @@ struct Ninep {
     last_used: u16,
     // La tabla de rutas: el "id" del contrato FS es un slot de aquí.
     // El 0 es la raíz (""). Sin estado en el servidor: solo nombres.
-    paths: [[u8; 32]; 16],
-    plens: [usize; 16],
+    // La tabla de rutas (cap. 36)... ya con la deuda pagada (cap. 39):
+    // 80 slots y un refcount por slot. Un slot con refs>0 tiene un fd
+    // vivo apuntándole y NO se recicla; el VFS lo libera con FFORGET.
+    paths: [[u8; 32]; NSLOTS],
+    plens: [usize; NSLOTS],
+    refs: [u8; NSLOTS],
     next: usize,
 }
 
@@ -220,8 +225,9 @@ impl Ninep {
             irq,
             avail_idx: 0,
             last_used: 0,
-            paths: [[0; 32]; 16],
-            plens: [0; 16],
+            paths: [[0; 32]; NSLOTS],
+            plens: [0; NSLOTS],
+            refs: [0; NSLOTS],
             next: 1,
         };
 
@@ -385,16 +391,25 @@ impl Ninep {
         if path.is_empty() {
             return 0;
         }
-        for i in 1..16 {
+        for i in 1..NSLOTS {
             if self.plens[i] == path.len() && &self.paths[i][..path.len()] == path {
                 return i as u64;
             }
         }
-        let i = self.next;
-        self.next = if self.next + 1 >= 16 { 1 } else { self.next + 1 };
-        self.paths[i][..path.len()].copy_from_slice(path);
-        self.plens[i] = path.len();
-        i as u64
+        // Reciclar solo slots sin fds vivos: la CICATRIZ del cap. 39 fue
+        // exactamente esta vuelta — tcc tenia tcc.h abierto, dieciseis
+        // includes despues su slot apuntaba a dlfcn.h, y la "EOF" en el
+        // byte 8192 era el final de OTRO archivo.
+        for _ in 0..NSLOTS {
+            let i = self.next;
+            self.next = if self.next + 1 >= NSLOTS { 1 } else { self.next + 1 };
+            if self.refs[i] == 0 {
+                self.paths[i][..path.len()].copy_from_slice(path);
+                self.plens[i] = path.len();
+                return i as u64;
+            }
+        }
+        0 // tabla llena de retenidos: imposible con MAX_OF=64 < NSLOTS
     }
 
     fn path_of(&self, id: u64) -> Option<&[u8]> {
@@ -402,7 +417,7 @@ impl Ninep {
         if id == 0 {
             return Some(b"");
         }
-        (id < 16 && self.plens[id] > 0).then(|| &self.paths[id][..self.plens[id]])
+        (id < NSLOTS && self.plens[id] > 0).then(|| &self.paths[id][..self.plens[id]])
     }
 
     /// Copia la ruta del slot `id` a un buffer propio: las operaciones
@@ -453,7 +468,7 @@ impl Ninep {
 
     /// Olvida el slot de una ruta (tras rename o unlink, su id miente).
     fn forget(&mut self, path: &[u8]) {
-        for i in 1..16 {
+        for i in 1..NSLOTS {
             if self.plens[i] == path.len() && &self.paths[i][..path.len()] == path {
                 self.plens[i] = 0;
             }
@@ -525,7 +540,13 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                             break;
                         }
                         Ok((size, kind)) => {
-                            reply.data[0] = p9.slot(&path[..plen]);
+                            let id = p9.slot(&path[..plen]);
+                            if msg.data[0] & 2 != 0 && id != 0 {
+                                // bit de retencion (cap. 39): habra un fd
+                                p9.refs[id as usize] =
+                                    p9.refs[id as usize].saturating_add(1);
+                            }
+                            reply.data[0] = id;
                             reply.data[1] = size;
                             reply.data[2] = kind;
                         }
@@ -781,7 +802,13 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                     if p9.rpc() == R_LERROR {
                         reply.data[0] = p9.lerror() as u64;
                     } else {
-                        reply.data[0] = p9.slot(&buf[..len]);
+                        let id = p9.slot(&buf[..len]);
+                        if id != 0 {
+                            // un create siempre acaba en un fd: retener
+                            p9.refs[id as usize] =
+                                p9.refs[id as usize].saturating_add(1);
+                        }
+                        reply.data[0] = id;
                         reply.data[1] = 0; // tamaño
                         reply.data[2] = 0; // no es directorio
                     }
@@ -814,6 +841,15 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                     r
                 }) as u64;
             }
+            tag::FFORGET => {
+                reply.tag = tag::FFORGET_R;
+                let id = msg.data[0] as usize;
+                if id > 0 && id < NSLOTS {
+                    p9.refs[id] = p9.refs[id].saturating_sub(1);
+                }
+                reply.data[0] = 0;
+            }
+
             // ---- la ventanilla POSIX completa (cap. 38) ------------------
             tag::PATH_ARG => {
                 reply.tag = tag::PATH_ARG_R;
