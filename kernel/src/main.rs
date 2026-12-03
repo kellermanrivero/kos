@@ -195,7 +195,20 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
             if rng.is_some() {
                 println!("[kernel] entropía virtio-rng detectada");
             }
-            bootimg::load_boot_agents(initrd, hw.uart_base, hw.initrd.unwrap().0, blk, blk2, net, rng);
+            let input = bootimg::probe_virtio(&hw, 18);
+            if input.is_some() {
+                println!("[kernel] teclado virtio-input detectado");
+            }
+            bootimg::load_boot_agents(
+                initrd,
+                hw.uart_base,
+                hw.initrd.unwrap().0,
+                blk,
+                blk2,
+                net,
+                rng,
+                input,
+            );
             match bootimg::spawn_posix(initrd, "bin/init", &["/bin/init"]) {
                 Some(id) => println!("[kernel] /bin/init cargado como agente {}", id),
                 None => println!("[kernel] (sin bin/init en el initramfs)"),

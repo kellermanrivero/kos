@@ -36,5 +36,6 @@
 - [El directorio de grains: nadie pregunta dónde](cap31-el-directorio.md)
 - [El cargador emigra: exec como política](cap32-el-cargador-emigra.md)
 - [virtio-rng: el driver de una tarde](cap33-virtio-rng.md)
+- [virtio-input: el dispositivo que habla primero](cap34-virtio-input.md)
 
 [Epílogo](epilogo.md)

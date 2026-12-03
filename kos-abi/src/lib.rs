@@ -133,6 +133,7 @@ pub mod agents {
     pub const SILO2: u32 = 11; // segundo silo: destino de migraciones (cap. 30)
     pub const GDIR: u32 = 12; // el directorio de grains (cap. 31)
     pub const RNG: u32 = 13; // driver de entropía virtio-rng (cap. 33)
+    pub const INPUT: u32 = 14; // driver de teclado virtio-input (cap. 34)
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -220,6 +221,12 @@ pub mod tag {
     /// → RNG_R: bytes inline; data[1]=cuántos dio el dispositivo.
     pub const RNG_GET: u32 = 0xb0;
     pub const RNG_R: u32 = 0xb1;
+
+    // --- eventos de entrada (cap. 34) ---------------------------------------
+    /// "Dame el siguiente evento" (aparca si no hay ninguno).
+    /// → INPUT_EV_R: data[0] = type<<48 | code<<32 | value (estilo evdev).
+    pub const INPUT_NEXT: u32 = 0xb2;
+    pub const INPUT_EV_R: u32 = 0xb3;
 
     // --- El directorio de grains (cap. 31) ----------------------------------
     /// ¿En qué silo vive este nombre? bytes=nombre, data[0]=pista (0 =
