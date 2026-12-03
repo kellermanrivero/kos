@@ -16,7 +16,7 @@ static int ls(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) return ls("/");
+    if (argc < 2) return ls("."); /* el directorio actual (cap. 16) */
     int rc = 0;
     for (int i = 1; i < argc; i++) {
         if (argc > 2) printf("%s:\n", argv[i]);

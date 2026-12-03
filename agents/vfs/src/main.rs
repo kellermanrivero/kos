@@ -349,6 +349,55 @@ fn close_fd(owner: u32, fd: u64) -> i64 {
     }
 }
 
+// ------------------------------------------- directorio actual (cwd) ----
+
+/// El cwd de cada proceso: una ruta SIN '/' inicial ("" = la raíz).
+/// Es el "pequeño estado por dueño" que prometía el epílogo: vive aquí,
+/// en el VFS, porque el kernel no sabe qué es un directorio.
+static mut CWDS: [([u8; 32], usize); NPROC] = [([0; 32], 0); NPROC];
+
+fn cwd(owner: u32) -> &'static mut ([u8; 32], usize) {
+    unsafe { &mut (*core::ptr::addr_of_mut!(CWDS))[owner as usize % NPROC] }
+}
+
+/// Resuelve `input` contra el cwd de `owner`, normalizando "." y "..".
+/// Devuelve la ruta canónica (sin '/' inicial) o None si no cabe.
+fn resolve_path(owner: u32, input: &[u8]) -> Option<([u8; 32], usize)> {
+    let mut out = [0u8; 32];
+    let mut len = 0usize;
+
+    // Punto de partida: la raíz si es absoluta, el cwd si no.
+    if input.first() != Some(&b'/') {
+        let c = cwd(owner);
+        out[..c.1].copy_from_slice(&c.0[..c.1]);
+        len = c.1;
+    }
+    for comp in input.split(|&b| b == b'/') {
+        match comp {
+            b"" | b"." => {}
+            b".." => {
+                // Recortar el último componente (en la raíz, no-op).
+                while len > 0 && out[len - 1] != b'/' {
+                    len -= 1;
+                }
+                len = len.saturating_sub(1);
+            }
+            c => {
+                if len + c.len() + 1 > 32 {
+                    return None;
+                }
+                if len > 0 {
+                    out[len] = b'/';
+                    len += 1;
+                }
+                out[len..len + c.len()].copy_from_slice(c);
+                len += c.len();
+            }
+        }
+    }
+    Some((out, len))
+}
+
 // ----------------------------------------------------- FS por mensajes --
 
 /// RPC bloqueante con un sistema de archivos (ramfs o ext2: contestan
@@ -375,7 +424,10 @@ fn do_open(from: u32, msg: &Message) -> i64 {
     if len == 32 {
         return ENAMETOOLONG;
     }
-    let (fs, sub) = route(&path[..len]);
+    let Some((abs, alen)) = resolve_path(from, &path[..len]) else {
+        return ENAMETOOLONG;
+    };
+    let (fs, sub) = route(&abs[..alen]);
     let mut lookup = Message::new(tag::LOOKUP);
     lookup.put_bytes(sub);
     let Some(r) = fs_call(fs, &lookup) else { return ENOENT };
@@ -470,6 +522,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 }
                 let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
                 procs[child] = ProcFds { fd: parent_tab, init: true };
+                *cwd(child as u32) = *cwd(from); // el hijo hereda el cwd
                 continue; // sin respuesta
             }
 
@@ -479,6 +532,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 }
                 let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
                 procs[from as usize % NPROC] = PROC_NONE;
+                *cwd(from) = ([0; 32], 0);
                 // Purgar los fantasmas: peticiones aparcadas del difunto.
                 purge_parked(from);
                 let mut c = Message::new(tag::TTY_CANCEL);
@@ -613,6 +667,42 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             tag::OPEN => {
                 reply.tag = tag::OPEN_R;
                 reply.data[0] = do_open(from, &msg) as u64;
+            }
+
+            // ---- directorio actual (cap. 16) -----------------------------
+            tag::CHDIR => {
+                reply.tag = tag::CHDIR_R;
+                let mut path = [0u8; 32];
+                let len = msg.get_bytes(&mut path);
+                reply.data[0] = (match resolve_path(from, &path[..len]) {
+                    None => ENAMETOOLONG,
+                    Some((abs, alen)) => {
+                        // Verificar que existe y es un directorio.
+                        let (fs, sub) = route(&abs[..alen]);
+                        let mut lk = Message::new(tag::LOOKUP);
+                        lk.put_bytes(sub);
+                        match fs_call(fs, &lk) {
+                            Some(r) if (r.data[0] as i64) >= 0 && r.data[2] != 0 => {
+                                let c = cwd(from);
+                                c.0[..alen].copy_from_slice(&abs[..alen]);
+                                c.1 = alen;
+                                0
+                            }
+                            Some(r) if (r.data[0] as i64) >= 0 => ENOTDIR,
+                            _ => ENOENT,
+                        }
+                    }
+                }) as u64;
+            }
+
+            tag::GETCWD => {
+                reply.tag = tag::GETCWD_R;
+                let c = cwd(from);
+                let mut buf = [0u8; 32];
+                buf[0] = b'/';
+                let n = c.1.min(31);
+                buf[1..1 + n].copy_from_slice(&c.0[..n]);
+                reply.put_bytes(&buf[..1 + n]);
             }
 
             tag::CLOSE => {

@@ -160,6 +160,15 @@ pub mod tag {
     /// pendientes, o un fantasma se comerá la próxima línea tecleada.
     pub const TTY_CANCEL: u32 = 0x71;
 
+    // --- Directorio actual (cap. 16) --------------------------------------
+    /// chdir: bytes = ruta (absoluta o relativa al cwd del remitente).
+    /// → CHDIR_R: data[0] = 0 o -errno.
+    pub const CHDIR: u32 = 0x74;
+    pub const CHDIR_R: u32 = 0x75;
+    /// getcwd. → GETCWD_R: bytes = ruta absoluta (sin NUL).
+    pub const GETCWD: u32 = 0x76;
+    pub const GETCWD_R: u32 = 0x77;
+
     // --- Transferencia masiva con grants (cap. 15) ------------------------
     /// read() grande: data[0]=fd, data[1]=len, data[2]=grant id (el dueño
     /// es el remitente). → READ_BIG_R: data[0]=bytes (0=EOF) o -errno

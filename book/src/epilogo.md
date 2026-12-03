@@ -40,7 +40,9 @@ el libro ya pagó quedan tachadas, con su capítulo:
 4. ~~**Transferencia masiva de datos**~~ — pagada en el **capítulo 15**:
    grants encadenados a la MINIX, 340× medidos. Quedan de ejercicio el
    caché de bloques en ext2 y la escritura.
-5. **cwd y `cd`** — un pequeño estado por dueño en el VFS.
+5. ~~**cwd y `cd`**~~ — pagada en el **capítulo 16**: el estado por dueño
+   en el VFS, la normalización de rutas, y el porqué eterno de que `cd`
+   sea un builtin.
 6. **virtio-net** — el driver es primo hermano del blk; encima, UDP.
 7. **SMP** — despertar los otros cores (`sev`), un lock de verdad en el
    planificador, y el modelo de actores demostrando por qué escala.

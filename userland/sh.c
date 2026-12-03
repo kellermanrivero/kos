@@ -122,8 +122,16 @@ int main(void) {
 
         if (!strcmp(argv[0], "exit"))
             return argc > 1 ? atoi(argv[1]) : 0;
+        if (!strcmp(argv[0], "cd")) {
+            /* cd es builtin a la fuerza: un hijo cambiaria SU cwd y
+             * moriria con el; el del shell debe cambiar aqui. */
+            const char *dst = argc > 1 ? argv[1] : "/";
+            if (chdir(dst) < 0)
+                printf("cd: no existe (o no es directorio): %s\n", dst);
+            continue;
+        }
         if (!strcmp(argv[0], "help")) {
-            printf("builtins: exit [n], help\n");
+            printf("builtins: exit [n], cd [dir], help\n");
             printf("programas: ls, cat, echo, hello, cow, actors (en /bin)\n");
             printf("tuberias:  ls /bin | cat\n");
             continue;

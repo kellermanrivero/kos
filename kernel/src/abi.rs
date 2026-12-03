@@ -12,7 +12,9 @@ use crate::{ipc, println, task};
 use kos_abi::{agents, tag, Message};
 
 // Números de syscall de Linux en AArch64 (asm-generic/unistd.h).
+const SYS_GETCWD: u64 = 17;
 const SYS_DUP: u64 = 23;
+const SYS_CHDIR: u64 = 49;
 const SYS_DUP3: u64 = 24;
 const SYS_IOCTL: u64 = 29;
 const SYS_PIPE2: u64 = 59;
@@ -99,6 +101,8 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
         SYS_DUP => sys_dup3(a0, u64::MAX),
         SYS_DUP3 => sys_dup3(a0, a1),
         SYS_OPENAT => sys_openat(a1),
+        SYS_CHDIR => sys_chdir(a0),
+        SYS_GETCWD => sys_getcwd(a0, a1),
         SYS_CLOSE => sys_close(a0),
         SYS_READ => sys_read(a0, a1, a2 as usize),
         SYS_GETDENTS64 => sys_getdents64(a0, a1, a2 as usize),
@@ -297,18 +301,41 @@ fn vfs_rpc(msg: Message) -> Message {
     ipc::krecv(agents::VFS as u64)
 }
 
-/// openat(dirfd, path, flags): rutas absolutas o relativas a la raíz.
+/// openat(dirfd, path, flags): la ruta viaja tal cual — absoluta o
+/// relativa, el cwd lo conoce el VFS (cap. 16), no nosotros.
 fn sys_openat(path_va: u64) -> i64 {
     let (buf, len) = match read_cstr(path_va) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let path = &buf[..len];
-    let path = if path.first() == Some(&b'/') { &path[1..] } else { path };
     let mut msg = Message::new(tag::OPEN);
-    msg.put_bytes(path);
+    msg.put_bytes(&buf[..len]);
     let r = vfs_rpc(msg);
     r.data[0] as i64
+}
+
+/// chdir(path): el VFS verifica y recuerda.
+fn sys_chdir(path_va: u64) -> i64 {
+    let (buf, len) = match read_cstr(path_va) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut msg = Message::new(tag::CHDIR);
+    msg.put_bytes(&buf[..len]);
+    vfs_rpc(msg).data[0] as i64
+}
+
+/// getcwd(buf, size): Linux devuelve la longitud (NUL incluido).
+fn sys_getcwd(buf: u64, size: u64) -> i64 {
+    let r = vfs_rpc(Message::new(tag::GETCWD));
+    let mut bytes = [0u8; 32];
+    let n = r.get_bytes(&mut bytes);
+    if (n as u64) + 1 > size {
+        return -34; // -ERANGE
+    }
+    copy_to_user(buf, &bytes[..n]);
+    copy_to_user(buf + n as u64, &[0]);
+    (n + 1) as i64
 }
 
 fn sys_close(fd: u64) -> i64 {
@@ -570,7 +597,6 @@ fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64) -> i64 {
         Err(e) => return e,
     };
     let path = &pbuf[..plen];
-    let path_stripped = if path.first() == Some(&b'/') { &path[1..] } else { path };
 
     // argv: hasta 15 cadenas de ≤63 bytes, leídas ANTES de tocar nada.
     let mut args_buf: [([u8; 64], usize); 16] = [([0; 64], 0); 16];
@@ -591,7 +617,7 @@ fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64) -> i64 {
         argc += 1;
     }
 
-    let Some(file) = slurp_via_vfs(path_stripped) else { return -2 }; // -ENOENT
+    let Some(file) = slurp_via_vfs(path) else { return -2 }; // -ENOENT
     let Some((mut asp, entry, image_end)) = crate::bootimg::build_image(&file) else {
         return -8; // -ENOEXEC
     };
