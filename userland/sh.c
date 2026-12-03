@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 
 #define MAXARGS 16
@@ -62,6 +63,18 @@ static void run(char **argv) {
         return;
     }
 
+    /* Redireccion "... > archivo" en la ultima etapa (cap. 21). */
+    char *outfile = 0;
+    {
+        char **last = stage[nstage - 1];
+        int n = 0;
+        while (last[n]) n++;
+        if (n >= 2 && !strcmp(last[n - 2], ">")) {
+            outfile = last[n - 1];
+            last[n - 2] = 0;
+        }
+    }
+
     /* Comprobar todas las etapas antes de fontanear nada. */
     char path[MAXSTAGES][96];
     for (int s = 0; s < nstage; s++)
@@ -80,6 +93,15 @@ static void run(char **argv) {
             /* El hijo: conectar stdin/stdout y soltar lo que sobra. */
             if (prevfd >= 0) { dup2(prevfd, 0); close(prevfd); }
             if (fds[1] >= 0) { dup2(fds[1], 1); close(fds[1]); close(fds[0]); }
+            if (outfile && s == nstage - 1) {
+                int ofd = open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (ofd < 0) {
+                    printf("sh: no pude abrir %s para escribir\n", outfile);
+                    _exit(1);
+                }
+                dup2(ofd, 1);
+                close(ofd);
+            }
             char *envp[] = { "PATH=/bin", "TERM=vt100", 0 };
             execve(path[s], stage[s], envp);
             printf("sh: no pude ejecutar %s\n", path[s]);

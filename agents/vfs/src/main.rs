@@ -432,6 +432,10 @@ fn route(path: &[u8]) -> (u32, &[u8]) {
 }
 
 fn do_open(from: u32, msg: &Message) -> i64 {
+    const O_CREAT: u64 = 0x40;
+    const O_TRUNC: u64 = 0x200;
+    let flags = msg.data[0];
+
     let mut path = [0u8; 32];
     let len = msg.get_bytes(&mut path);
     if len == 32 {
@@ -443,9 +447,25 @@ fn do_open(from: u32, msg: &Message) -> i64 {
     let (fs, sub) = route(&abs[..alen]);
     let mut lookup = Message::new(tag::LOOKUP);
     lookup.put_bytes(sub);
-    let Some(r) = fs_call(fs, &lookup) else { return ENOENT };
+    let Some(mut r) = fs_call(fs, &lookup) else { return ENOENT };
     if (r.data[0] as i64) < 0 {
-        return ENOENT;
+        // No existe. ¿O_CREAT? Que el FS lo haga nacer (cap. 21).
+        if flags & O_CREAT == 0 {
+            return ENOENT;
+        }
+        let mut cr = Message::new(tag::FCREATE);
+        cr.put_bytes(sub);
+        match fs_call(fs, &cr) {
+            Some(c) if (c.data[0] as i64) > 0 => r = c,
+            Some(c) => return c.data[0] as i64,
+            None => return ENOENT,
+        }
+    } else if flags & O_TRUNC != 0 && r.data[2] == 0 {
+        // Existe y piden vaciarlo: truncado real en el FS.
+        let mut tr = Message::new(tag::FTRUNC);
+        tr.data[0] = r.data[0];
+        let _ = fs_call(fs, &tr);
+        r.data[1] = 0; // el tamaño conocido ahora es cero
     }
     let Some(fd) = fd_alloc(from) else { return EMFILE };
     let node = Node::Fs { fs, id: r.data[0], size: r.data[1], is_dir: r.data[2] != 0 };
@@ -697,6 +717,37 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                                 }
                             }
                         }
+                        Node::Fs { fs, id, .. } => {
+                            // Escritura grande a un archivo (cap. 21): el
+                            // grant del proceso se reexporta al FS.
+                            let fid = user::grant_forward(from, gid, fs, 0, len);
+                            if fid < 0 {
+                                EAGAIN
+                            } else {
+                                let mut w = Message::new(tag::FWRITE_BIG);
+                                w.data[0] = id;
+                                w.data[1] = ofs()[i].pos;
+                                w.data[2] = len;
+                                w.data[3] = fid as u64;
+                                let res = match fs_call(fs, &w) {
+                                    Some(r) if (r.data[0] as i64) > 0 => {
+                                        let n = r.data[0];
+                                        ofs()[i].pos += n;
+                                        let p = ofs()[i].pos;
+                                        if let Node::Fs { size, .. } = &mut ofs()[i].node {
+                                            if p > *size {
+                                                *size = p;
+                                            }
+                                        }
+                                        n as i64
+                                    }
+                                    Some(r) => r.data[0] as i64,
+                                    None => EIO,
+                                };
+                                user::grant_revoke(fid as u32);
+                                res
+                            }
+                        }
                         _ => EBADF,
                     },
                 }) as u64;
@@ -782,9 +833,32 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                                 reply.tag = tag::WRITE_R;
                                 reply.data[0] = EAGAIN as u64;
                             }
+                        } else if let Node::Fs { fs, id, .. } = ofs()[i].node {
+                            // Escribir un archivo (cap. 21): al FS, con el
+                            // offset en corr (data[1] la ocupa el payload).
+                            reply.tag = tag::WRITE_R;
+                            let mut w = msg;
+                            w.tag = tag::FWRITE;
+                            w.data[0] = id;
+                            w.corr = ofs()[i].pos;
+                            match fs_call(fs, &w) {
+                                Some(r) if (r.data[0] as i64) > 0 => {
+                                    let n = r.data[0];
+                                    ofs()[i].pos += n;
+                                    let p = ofs()[i].pos;
+                                    if let Node::Fs { size, .. } = &mut ofs()[i].node {
+                                        if p > *size {
+                                            *size = p;
+                                        }
+                                    }
+                                    reply.data[0] = n;
+                                }
+                                Some(r) => reply.data[0] = r.data[0],
+                                None => reply.data[0] = EIO as u64,
+                            }
                         } else {
                             reply.tag = tag::WRITE_R;
-                            reply.data[0] = EBADF as u64; // escribir archivos: pendiente
+                            reply.data[0] = EBADF as u64;
                         }
                     }
                     Res::Bad => {
@@ -890,6 +964,36 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     }
                     _ => reply.data[0] = EBADF as u64,
                 }
+            }
+
+            // lseek (cap. 21): mover el cursor del archivo abierto.
+            tag::SEEK => {
+                reply.tag = tag::SEEK_R;
+                reply.data[0] = (match resolve(from, msg.data[0]) {
+                    Res::Open(i) => {
+                        if let Node::Fs { size, .. } = ofs()[i].node {
+                            let off = msg.data[1] as i64;
+                            let base = match msg.data[2] {
+                                0 => Some(0),                   // SEEK_SET
+                                1 => Some(ofs()[i].pos as i64), // SEEK_CUR
+                                2 => Some(size as i64),         // SEEK_END
+                                _ => None,
+                            };
+                            match base {
+                                None => -22, // EINVAL
+                                Some(b) if b + off < 0 => -22,
+                                Some(b) => {
+                                    ofs()[i].pos = (b + off) as u64;
+                                    b + off
+                                }
+                            }
+                        } else {
+                            -29 // ESPIPE: las tuberías no rebobinan
+                        }
+                    }
+                    Res::Console => -29,
+                    Res::Bad => EBADF,
+                }) as u64;
             }
 
             tag::STAT => {

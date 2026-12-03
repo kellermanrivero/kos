@@ -20,6 +20,7 @@ const SYS_IOCTL: u64 = 29;
 const SYS_PIPE2: u64 = 59;
 const SYS_FACCESSAT: u64 = 48;
 const SYS_OPENAT: u64 = 56;
+const SYS_LSEEK: u64 = 62;
 const SYS_CLOSE: u64 = 57;
 const SYS_GETDENTS64: u64 = 61;
 const SYS_READ: u64 = 63;
@@ -101,7 +102,8 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
         SYS_PIPE2 => sys_pipe2(a0),
         SYS_DUP => sys_dup3(a0, u64::MAX),
         SYS_DUP3 => sys_dup3(a0, a1),
-        SYS_OPENAT => sys_openat(a1),
+        SYS_OPENAT => sys_openat(a1, a2),
+        SYS_LSEEK => sys_lseek(a0, a1, a2),
         SYS_CHDIR => sys_chdir(a0),
         SYS_GETCWD => sys_getcwd(a0, a1),
         SYS_CLOSE => sys_close(a0),
@@ -343,16 +345,27 @@ fn rpc_abort(server: usize) -> Message {
 }
 
 /// openat(dirfd, path, flags): la ruta viaja tal cual — absoluta o
-/// relativa, el cwd lo conoce el VFS (cap. 16), no nosotros.
-fn sys_openat(path_va: u64) -> i64 {
+/// relativa, el cwd lo conoce el VFS (cap. 16), no nosotros. Los flags
+/// (O_CREAT, O_TRUNC) viajan en data[0] desde el cap. 21.
+fn sys_openat(path_va: u64, flags: u64) -> i64 {
     let (buf, len) = match read_cstr(path_va) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let mut msg = Message::new(tag::OPEN);
+    msg.data[0] = flags;
     msg.put_bytes(&buf[..len]);
     let r = vfs_rpc(msg);
     r.data[0] as i64
+}
+
+/// lseek(fd, off, whence): el cursor vive en el VFS; solo traducimos.
+fn sys_lseek(fd: u64, off: u64, whence: u64) -> i64 {
+    let mut msg = Message::new(tag::SEEK);
+    msg.data[0] = fd;
+    msg.data[1] = off;
+    msg.data[2] = whence;
+    vfs_rpc(msg).data[0] as i64
 }
 
 /// chdir(path): el VFS verifica y recuerda.
@@ -517,7 +530,7 @@ fn sys_fstat(fd: u64, statbuf: u64) -> i64 {
 }
 
 fn sys_newfstatat(path_va: u64, statbuf: u64, _flags: u64) -> i64 {
-    let fd = sys_openat(path_va);
+    let fd = sys_openat(path_va, 0);
     if fd < 0 {
         return fd;
     }
@@ -527,7 +540,7 @@ fn sys_newfstatat(path_va: u64, statbuf: u64, _flags: u64) -> i64 {
 }
 
 fn sys_faccessat(path_va: u64) -> i64 {
-    let fd = sys_openat(path_va);
+    let fd = sys_openat(path_va, 0);
     if fd < 0 {
         return fd;
     }

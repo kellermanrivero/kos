@@ -23,5 +23,6 @@
 - [El silo adulto: ciclo de vida, links y rendición](cap18-el-silo-adulto.md)
 - [SMP: cuatro cores y un candado gigante](cap19-smp.md)
 - [EINTR: interrumpir sin dejar fantasmas](cap20-eintr.md)
+- [La escritura: el disco deja de ser un museo](cap21-la-escritura.md)
 
 [Epílogo](epilogo.md)

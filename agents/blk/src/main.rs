@@ -103,18 +103,18 @@ impl Blk {
         Blk { dma_pa, irq, avail_idx: 0, last_used: 0, cached_lba: u64::MAX }
     }
 
-    /// Lee el sector `lba` al buffer DMA (y lo deja cacheado).
-    fn read_sector(&mut self, lba: u64) -> bool {
-        if self.cached_lba == lba {
-            return true;
-        }
-        // Cabecera de petición: type=VIRTIO_BLK_T_IN (leer), sector.
-        dma_write::<u32>(OFF_HDR, 0);
+    /// Una petición virtio completa (leer o escribir el sector `lba`
+    /// desde/hacia el buffer de datos DMA) y la espera de su used.
+    fn transfer(&mut self, lba: u64, write: bool) -> bool {
+        // Cabecera: type = VIRTIO_BLK_T_IN (0, leer) / T_OUT (1, escribir).
+        dma_write::<u32>(OFF_HDR, write as u32);
         dma_write::<u32>(OFF_HDR + 4, 0);
         dma_write::<u64>(OFF_HDR + 8, lba);
         dma_write::<u8>(OFF_STATUS, 0xff);
 
         // Tres descriptores encadenados: header → datos → status.
+        // En una lectura el DISPOSITIVO escribe los datos (flag WRITE);
+        // en una escritura los lee — el flag desaparece. Simetría pura.
         let d = |i: u64, addr: u64, len: u32, flags: u16, next: u16| {
             let base = OFF_DESC + i * 16;
             dma_write::<u64>(base, addr);
@@ -123,7 +123,8 @@ impl Blk {
             dma_write::<u16>(base + 14, next);
         };
         d(0, self.dma_pa + OFF_HDR, 16, 1, 1); // NEXT
-        d(1, self.dma_pa + OFF_DATA, SECTOR as u32, 1 | 2, 2); // NEXT|WRITE
+        let data_flags = if write { 1 } else { 1 | 2 }; // NEXT (| WRITE al leer)
+        d(1, self.dma_pa + OFF_DATA, SECTOR as u32, data_flags, 2);
         d(2, self.dma_pa + OFF_STATUS, 1, 2, 0); // WRITE
 
         // Publicar en el anillo avail y avisar.
@@ -148,6 +149,19 @@ impl Blk {
         let ok = dma_read::<u8>(OFF_STATUS) == 0;
         self.cached_lba = if ok { lba } else { u64::MAX };
         ok
+    }
+
+    /// Lee el sector `lba` al buffer DMA (y lo deja cacheado).
+    fn read_sector(&mut self, lba: u64) -> bool {
+        if self.cached_lba == lba {
+            return true;
+        }
+        self.transfer(lba, false)
+    }
+
+    /// Escribe el buffer DMA al sector `lba` (queda cacheado tal cual).
+    fn write_sector(&mut self, lba: u64) -> bool {
+        self.transfer(lba, true)
     }
 }
 
@@ -189,6 +203,29 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                 done += n;
             }
             reply.data[0] = if done == 0 { (-5i64) as u64 } else { done };
+            user::send(from as u32, &reply);
+            continue;
+        }
+        // Escritura (cap. 21): sectores enteros desde el grant del ext2.
+        if msg.tag == tag::BLK_WRITE_BIG {
+            let (off, len, gid, goff) =
+                (msg.data[0], msg.data[1], msg.data[2] as u32, msg.data[3]);
+            let mut reply = Message::new(tag::BLK_WRITE_BIG_R);
+            reply.corr = msg.corr;
+            let mut done = 0u64;
+            let aligned = off % SECTOR as u64 == 0 && len % SECTOR as u64 == 0;
+            while aligned && done < len {
+                let lba = (off + done) / SECTOR as u64;
+                // Traer los 512 bytes del grant al buffer DMA y al disco.
+                if user::gcopy(from as u32, gid, goff + done, DMA_VA + OFF_DATA, SECTOR as u64, false) < 0 {
+                    break;
+                }
+                if !blk.write_sector(lba) {
+                    break;
+                }
+                done += SECTOR as u64;
+            }
+            reply.data[0] = if done == len && aligned { done } else { (-5i64) as u64 };
             user::send(from as u32, &reply);
             continue;
         }

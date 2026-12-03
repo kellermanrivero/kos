@@ -9,7 +9,7 @@ MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fs
 OBJCOPY  := aarch64-none-elf-objcopy
 AGENTS   := pea vfs tty ramfs blk ext2 silo net
 
-.PHONY: all build agents userland initramfs run gdb test clippy book serve-book clean
+.PHONY: all build agents userland initramfs disk redisk run gdb test clippy book serve-book clean
 
 all: build initramfs disk
 
@@ -36,13 +36,23 @@ initramfs: agents userland
 	python3 scripts/mkinitramfs.py $(INITRAMFS) target/initramfs
 
 # El disco: un ext2 de verdad, poblado sin montar nada (mke2fs -d).
-disk:
+# Desde el cap. 21 el disco PERSISTE entre arranques (ya escribimos en
+# él): solo se regenera si no existe. `make redisk` lo rehace de cero.
+disk: $(DISK)
+
+$(DISK):
 	rm -rf target/diskroot
 	mkdir -p target/diskroot/docs
 	printf 'Hola desde un disco virtio-blk con ext2.\nCada byte de este archivo viajo: shell -> VFS -> ext2 -> blk -> virtqueue -> QEMU.\n' > target/diskroot/README
 	printf 'K OS: microkernel de agentes.\n' > target/diskroot/docs/nota.txt
 	python3 -c "import sys; sys.stdout.write('sectores que viajan por una cadena de grants\n' * 4500)" > target/diskroot/grande.txt
+	python3 -c "import sys; sys.stdout.write('la cache de bloques me recuerda\n' * 750)" > target/diskroot/mediano.txt
+	touch target/diskroot/silo.store
 	$(MKE2FS) -q -F -b 1024 -t ext2 -d target/diskroot -I 128 $(DISK) 1m
+
+redisk:
+	rm -f $(DISK)
+	$(MAKE) disk
 
 run: build initramfs disk
 	scripts/run-qemu.sh $(IMAGE) -initrd $(INITRAMFS) \

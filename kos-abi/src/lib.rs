@@ -165,6 +165,12 @@ pub mod tag {
     /// pendientes, o un fantasma se comerá la próxima línea tecleada.
     pub const TTY_CANCEL: u32 = 0x71;
 
+    // --- lseek (cap. 21) ---------------------------------------------------
+    /// data[0]=fd, data[1]=offset (i64), data[2]=whence (0 SET, 1 CUR,
+    /// 2 END). → SEEK_R: data[0]=posición nueva o -errno.
+    pub const SEEK: u32 = 0x7a;
+    pub const SEEK_R: u32 = 0x7b;
+
     // --- Cancelación de RPCs (cap. 20, EINTR) -----------------------------
     /// "Olvida lo que te pedí": una señal interrumpió al remitente a
     /// mitad de un RPC. El servidor purga lo aparcado del remitente y
@@ -216,6 +222,10 @@ pub mod tag {
     /// (reexportado por ext2), data[3]=offset dentro del grant.
     pub const BLK_READ_BIG: u32 = 0x86;
     pub const BLK_READ_BIG_R: u32 = 0x87;
+    /// Escribir al disco (cap. 21): mismos campos, offset y longitud
+    /// múltiplos de 512 (el ext2 escribe bloques enteros desde su caché).
+    pub const BLK_WRITE_BIG: u32 = 0x88;
+    pub const BLK_WRITE_BIG_R: u32 = 0x89;
 
     // --- Emulación POSIX (el puente ⇄ PEA) --------------------------------
     /// "He tenido un hijo": data[0] = id del hijo. Sin respuesta.
@@ -266,6 +276,22 @@ pub mod tag {
     /// Entrada n del directorio id: data[0]=id, data[1]=n.
     pub const FREADDIR: u32 = 0x24;
     pub const FREADDIR_R: u32 = 0x25;
+
+    // --- Escritura (cap. 21) — solo la habla el ext2; ramfs: -EROFS ------
+    /// Escribir en el nodo: data[0]=id, corr=offset (data[1] lo ocupa la
+    /// longitud del payload inline), bytes = datos. → data[0]=n o -errno.
+    pub const FWRITE: u32 = 0x26;
+    pub const FWRITE_R: u32 = 0x27;
+    /// Truncar a cero: data[0]=id (libera bloques de verdad).
+    pub const FTRUNC: u32 = 0x28;
+    pub const FTRUNC_R: u32 = 0x29;
+    /// Crear archivo: bytes=ruta. → data[0]=id o -errno, data[1]=0.
+    pub const FCREATE: u32 = 0x2a;
+    pub const FCREATE_R: u32 = 0x2b;
+    /// Escritura grande: data[0]=id, data[1]=offset, data[2]=len,
+    /// data[3]=grant id (solo-lectura). → data[0]=n o -errno.
+    pub const FWRITE_BIG: u32 = 0x9a;
+    pub const FWRITE_BIG_R: u32 = 0x9b;
 }
 
 impl Message {

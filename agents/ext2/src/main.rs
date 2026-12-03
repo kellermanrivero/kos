@@ -1,12 +1,19 @@
-//! El agente ext2: un sistema de archivos REAL, de solo lectura.
+//! El agente ext2: un sistema de archivos REAL — y desde el cap. 21,
+//! de lectura Y ESCRITURA, con caché de bloques.
 //!
-//! Habla el mismo protocolo que el ramfs (LOOKUP/FREAD/FREADDIR) — para
-//! el VFS son intercambiables — pero sus bytes vienen del disco, pedidos
-//! al agente blk por mensajes. El "id de nodo" es el número de inodo.
+//! Habla el mismo protocolo que el ramfs (LOOKUP/FREAD/FREADDIR...) y lo
+//! amplía con FWRITE/FTRUNC/FCREATE. Sus bytes viven en el disco, pedidos
+//! al agente blk por mensajes; entre medias, una **caché de bloques**
+//! write-through de 32 × 1 KB con mapeo directo: las relecturas no tocan
+//! el disco, las escrituras pasan por la caché y bajan al momento.
+//! El detalle sabroso: la caché se alimenta con los grants del cap. 15 —
+//! ext2 le otorga al blk una ventana sobre SU PROPIA línea de caché y el
+//! driver deposita los sectores ahí directamente.
 //!
-//! Alcance honesto: bloques de 1 KB, bloques directos + indirecto simple
-//! (archivos hasta ~268 KB), sin escritura. Suficiente para montar un
-//! disco de verdad y entender el formato con las manos.
+//! Alcance honesto: bloques de 1 KB, un solo grupo, crecimiento solo por
+//! bloques directos (archivos nuevos ≤ 12 KB), creación de archivos en
+//! directorios con hueco, truncado real (libera bloques y contadores —
+//! e2fsck da el visto bueno). Sin borrado, sin directorios nuevos.
 
 #![no_std]
 #![no_main]
@@ -16,29 +23,75 @@ use kos_abi::{agents, tag, user, Message, ANY};
 const BS: u64 = 1024; // tamaño de bloque (forzado con mke2fs -b 1024)
 const ROOT_INO: u64 = 2;
 const ENOENT: i64 = -2;
+const EIO: i64 = -5;
+const ENOSPC: i64 = -28;
 
-/// Lee `buf.len()` bytes del disco en el offset absoluto `off`.
-fn disk_read(off: u64, buf: &mut [u8]) -> bool {
+// ------------------------------------------------- caché de bloques -----
+
+const NCACHE: usize = 32;
+
+struct CLine {
+    blk: u64,
+    valid: bool,
+    buf: [u8; BS as usize],
+}
+
+const CLEAN: CLine = CLine { blk: 0, valid: false, buf: [0; BS as usize] };
+static mut CACHE: [CLine; NCACHE] = [CLEAN; NCACHE];
+
+fn lines() -> &'static mut [CLine; NCACHE] {
+    unsafe { &mut *core::ptr::addr_of_mut!(CACHE) }
+}
+
+/// Mueve 1 KB entre el disco y un buffer local, por grant (cap. 15).
+fn blk_io(buf: &[u8; BS as usize], blk: u64, write: bool) -> bool {
+    let gid = user::grant(agents::BLK, buf.as_ptr() as u64, BS, !write);
+    if gid < 0 {
+        return false;
+    }
+    let mut m = Message::new(if write { tag::BLK_WRITE_BIG } else { tag::BLK_READ_BIG });
+    m.data[0] = blk * BS;
+    m.data[1] = BS;
+    m.data[2] = gid as u64;
+    m.data[3] = 0;
+    let mut r = Message::new(0);
+    let ok = user::call(agents::BLK, &m, &mut r) >= 0 && (r.data[0] as i64) > 0;
+    user::grant_revoke(gid as u32);
+    ok
+}
+
+/// La línea de caché del bloque `blk`, cargándola si hace falta.
+/// Mapeo directo: el bloque N vive en la línea N % 32, y desaloja sin
+/// pena a quien estuviera (write-through: nada que salvar).
+fn cache(blk: u64) -> Option<&'static mut [u8; BS as usize]> {
+    let l = &mut lines()[blk as usize % NCACHE];
+    if !(l.valid && l.blk == blk) {
+        l.valid = false;
+        if !blk_io(&l.buf, blk, false) {
+            return None;
+        }
+        l.blk = blk;
+        l.valid = true;
+    }
+    Some(&mut l.buf)
+}
+
+/// Baja al disco la línea (ya modificada) del bloque `blk`.
+fn cache_flush(blk: u64) -> bool {
+    let l = &lines()[blk as usize % NCACHE];
+    l.valid && l.blk == blk && blk_io(&l.buf, blk, true)
+}
+
+/// Lee un rango arbitrario de bytes del disco, a través de la caché.
+fn disk_read(off: u64, out: &mut [u8]) -> bool {
     let mut done = 0usize;
-    while done < buf.len() {
-        let want = (buf.len() - done).min(32);
-        let mut m = Message::new(tag::BLK_READ);
-        m.data[0] = off + done as u64;
-        m.data[1] = want as u64;
-        let mut r = Message::new(0);
-        if user::call(agents::BLK, &m, &mut r) < 0 || r.tag != tag::BLK_READ_R {
-            return false;
-        }
-        if (r.data[0] as i64) < 0 {
-            return false;
-        }
-        let mut bytes = [0u8; 32];
-        let n = r.get_bytes(&mut bytes);
-        if n == 0 {
-            return false;
-        }
-        buf[done..done + n].copy_from_slice(&bytes[..n]);
-        done += n;
+    while done < out.len() {
+        let pos = off + done as u64;
+        let (blk, in_blk) = (pos / BS, (pos % BS) as usize);
+        let chunk = (BS as usize - in_blk).min(out.len() - done);
+        let Some(line) = cache(blk) else { return false };
+        out[done..done + chunk].copy_from_slice(&line[in_blk..in_blk + chunk]);
+        done += chunk;
     }
     true
 }
@@ -55,6 +108,8 @@ struct Fs {
     inode_size: u64,
     /// offset absoluto de la tabla de descriptores de grupo
     gd_off: u64,
+    /// primer bloque de datos (1 con bloques de 1K)
+    first_block: u64,
 }
 
 impl Fs {
@@ -77,11 +132,12 @@ impl Fs {
             inodes_per_group: u32le(&sb, 40),
             inode_size,
             gd_off: 2 * BS, // con bloques de 1K, los GD van en el bloque 2
+            first_block: u32le(&sb, 20) as u64,
         })
     }
 
-    /// Lee el inodo `ino` (sus primeros 128 bytes: lo que usamos).
-    fn inode(&self, ino: u64) -> Option<[u8; 128]> {
+    /// Byte absoluto donde vive el inodo `ino`.
+    fn inode_off(&self, ino: u64) -> Option<u64> {
         let group = (ino - 1) / self.inodes_per_group as u64;
         let index = (ino - 1) % self.inodes_per_group as u64;
         let mut gd = [0u8; 32];
@@ -89,8 +145,23 @@ impl Fs {
             return None;
         }
         let table = u32le(&gd, 8) as u64; // bg_inode_table
+        Some(table * BS + index * self.inode_size)
+    }
+
+    /// Lee el inodo `ino` (sus primeros 128 bytes: lo que usamos).
+    fn inode(&self, ino: u64) -> Option<[u8; 128]> {
+        let off = self.inode_off(ino)?;
         let mut raw = [0u8; 128];
-        disk_read(table * BS + index * self.inode_size, &mut raw).then_some(raw)
+        disk_read(off, &mut raw).then_some(raw)
+    }
+
+    /// Escribe el inodo de vuelta (vía caché, write-through).
+    fn inode_write(&self, ino: u64, inode: &[u8; 128]) -> bool {
+        let Some(off) = self.inode_off(ino) else { return false };
+        let (blk, in_blk) = (off / BS, (off % BS) as usize);
+        let Some(line) = cache(blk) else { return false };
+        line[in_blk..in_blk + 128].copy_from_slice(inode);
+        cache_flush(blk)
     }
 
     /// Bloque físico n.º `n` de un inodo (directos + indirecto simple).
@@ -111,7 +182,7 @@ impl Fs {
         (b != 0).then_some(b)
     }
 
-    /// Lee del contenido de un inodo.
+    /// Lee del contenido de un inodo (vía caché).
     fn read(&self, inode: &[u8; 128], off: u64, out: &mut [u8]) -> usize {
         let size = u32le(inode, 4) as u64;
         if off >= size {
@@ -130,8 +201,7 @@ impl Fs {
                     }
                 }
                 None => {
-                    // Agujero: ceros.
-                    out[done..done + chunk].fill(0);
+                    out[done..done + chunk].fill(0); // agujero: ceros
                 }
             }
             done += chunk;
@@ -139,38 +209,261 @@ impl Fs {
         done
     }
 
-    /// El read grande: reexporta el grant (del VFS) al blk y le pide los
-    /// tramos de disco de cada bloque del archivo. Los agujeros se
-    /// rellenan con ceros desde un buffer local. Devuelve bytes o -errno.
+    // ---------------------------------------------- asignación (cap. 21) --
+
+    /// Ajusta (+delta) un contador: los libres del grupo y del superbloque.
+    fn adjust_free(&self, blocks: bool, delta: i32) -> Option<()> {
+        // Descriptor del grupo 0 (bloque 2): u16 en +12 (bloques) / +14 (inodos).
+        let gd_blk = self.gd_off / BS;
+        let o = (self.gd_off % BS) as usize + if blocks { 12 } else { 14 };
+        {
+            let line = cache(gd_blk)?;
+            let v = (u16le(line, o) as i32 + delta) as u16;
+            line[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        cache_flush(gd_blk).then_some(())?;
+        // Superbloque (bloque 1): u32 en +12 (bloques) / +16 (inodos).
+        let so = if blocks { 12 } else { 16 };
+        {
+            let line = cache(1)?;
+            let v = (u32le(line, so) as i32 + delta) as u32;
+            line[so..so + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        cache_flush(1).then_some(())
+    }
+
+    /// Reserva un bloque libre en el bitmap y lo devuelve LIMPIO.
+    fn alloc_block(&self) -> Option<u64> {
+        let mut gd = [0u8; 32];
+        disk_read(self.gd_off, &mut gd).then_some(())?;
+        let bitmap_blk = u32le(&gd, 0) as u64;
+        let bit = {
+            let line = cache(bitmap_blk)?;
+            let i = line.iter().position(|&b| b != 0xff)?;
+            let bit = line[i].trailing_ones() as usize;
+            line[i] |= 1 << bit;
+            i * 8 + bit
+        };
+        cache_flush(bitmap_blk).then_some(())?;
+        self.adjust_free(true, -1)?;
+        let blk = bit as u64 + self.first_block;
+        // El bloque trae la basura de su vida anterior: a cero.
+        {
+            let line = cache(blk)?;
+            line.fill(0);
+        }
+        cache_flush(blk).then_some(())?;
+        Some(blk)
+    }
+
+    /// Devuelve un bloque al bitmap.
+    fn free_block(&self, blk: u64) -> Option<()> {
+        let mut gd = [0u8; 32];
+        disk_read(self.gd_off, &mut gd).then_some(())?;
+        let bitmap_blk = u32le(&gd, 0) as u64;
+        let bit = (blk - self.first_block) as usize;
+        {
+            let line = cache(bitmap_blk)?;
+            line[bit / 8] &= !(1 << (bit % 8));
+        }
+        cache_flush(bitmap_blk).then_some(())?;
+        self.adjust_free(true, 1)
+    }
+
+    /// Reserva un inodo libre.
+    fn alloc_inode(&self) -> Option<u64> {
+        let mut gd = [0u8; 32];
+        disk_read(self.gd_off, &mut gd).then_some(())?;
+        let bitmap_blk = u32le(&gd, 4) as u64;
+        let bit = {
+            let line = cache(bitmap_blk)?;
+            let i = line.iter().position(|&b| b != 0xff)?;
+            let bit = line[i].trailing_ones() as usize;
+            line[i] |= 1 << bit;
+            i * 8 + bit
+        };
+        cache_flush(bitmap_blk).then_some(())?;
+        self.adjust_free(false, -1)?;
+        Some(bit as u64 + 1) // los inodos se numeran desde 1
+    }
+
+    // ------------------------------------------------ escritura (cap. 21) --
+
+    /// Escribe `data` en el inodo `ino` desde `off`, asignando bloques
+    /// (solo directos al crecer). Devuelve bytes escritos o -errno.
+    fn write(&self, ino: u64, off: u64, data: &[u8]) -> i64 {
+        let Some(mut inode) = self.inode(ino) else { return EIO };
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = off + done as u64;
+            let (bn, in_blk) = (pos / BS, (pos % BS) as usize);
+            let chunk = (BS as usize - in_blk).min(data.len() - done);
+            let b = match self.file_block(&inode, bn) {
+                Some(b) => b,
+                None => {
+                    if bn >= 12 {
+                        break; // crecer más allá de los directos: ejercicio
+                    }
+                    let Some(nb) = self.alloc_block() else { break };
+                    let o = 40 + bn as usize * 4;
+                    inode[o..o + 4].copy_from_slice(&(nb as u32).to_le_bytes());
+                    // i_blocks cuenta sectores de 512: un bloque son 2.
+                    let ib = u32le(&inode, 28) + 2;
+                    inode[28..32].copy_from_slice(&ib.to_le_bytes());
+                    nb
+                }
+            };
+            {
+                let Some(line) = cache(b) else { break };
+                line[in_blk..in_blk + chunk].copy_from_slice(&data[done..done + chunk]);
+            }
+            if !cache_flush(b) {
+                break;
+            }
+            done += chunk;
+        }
+        if done == 0 && !data.is_empty() {
+            return ENOSPC;
+        }
+        let end = off + done as u64;
+        if end > u32le(&inode, 4) as u64 {
+            inode[4..8].copy_from_slice(&(end as u32).to_le_bytes());
+        }
+        if !self.inode_write(ino, &inode) {
+            return EIO;
+        }
+        done as i64
+    }
+
+    /// Truncado REAL: libera todos los bloques (directos, los que lista
+    /// el indirecto, y el indirecto mismo), tamaño y i_blocks a cero.
+    /// Así e2fsck no tiene nada que reprochar.
+    fn truncate(&self, ino: u64) -> bool {
+        let Some(mut inode) = self.inode(ino) else { return false };
+        for i in 0..12 {
+            let o = 40 + i * 4;
+            let b = u32le(&inode, o) as u64;
+            if b != 0 {
+                let _ = self.free_block(b);
+                inode[o..o + 4].fill(0);
+            }
+        }
+        let ind = u32le(&inode, 88) as u64; // 40 + 12*4
+        if ind != 0 {
+            let mut entries = [0u8; BS as usize];
+            if disk_read(ind * BS, &mut entries) {
+                for i in 0..(BS as usize / 4) {
+                    let b = u32le(&entries, i * 4) as u64;
+                    if b != 0 {
+                        let _ = self.free_block(b);
+                    }
+                }
+            }
+            let _ = self.free_block(ind);
+            inode[88..92].fill(0);
+        }
+        inode[4..8].fill(0); // i_size
+        inode[28..32].fill(0); // i_blocks
+        self.inode_write(ino, &inode)
+    }
+
+    /// Crea un archivo regular vacío. Devuelve su inodo, o None si el
+    /// directorio no tiene hueco en sus bloques actuales (confesado).
+    fn create(&self, path: &str) -> Option<u64> {
+        let (dir, name) = match path.rfind('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => ("", path),
+        };
+        if name.is_empty() || name.len() > 30 {
+            return None;
+        }
+        let (dino, _, is_dir) = self.lookup(dir)?;
+        if !is_dir {
+            return None;
+        }
+        let dinode = self.inode(dino)?;
+        let ino = self.alloc_inode()?;
+
+        // El inodo nuevo: regular 0644, un link, todo lo demás a cero.
+        let mut node = [0u8; 128];
+        node[0..2].copy_from_slice(&0o100644u16.to_le_bytes());
+        node[26..28].copy_from_slice(&1u16.to_le_bytes()); // i_links_count
+        if !self.inode_write(ino, &node) {
+            return None;
+        }
+
+        // Insertar la entrada en el directorio: buscar una con holgura
+        // (rec_len > lo que de verdad usa) y partirla en dos.
+        let need = 8 + ((name.len() + 3) & !3);
+        let dsize = u32le(&dinode, 4) as u64;
+        let mut bn = 0u64;
+        while bn * BS < dsize {
+            let b = self.file_block(&dinode, bn)?;
+            let mut placed = false;
+            {
+                let line = cache(b)?;
+                let mut off = 0usize;
+                while off + 8 <= BS as usize {
+                    let e_ino = u32le(line, off);
+                    let rec = u16le(line, off + 4) as usize;
+                    if rec < 8 {
+                        break; // entrada corrupta: huir
+                    }
+                    let nl = line[off + 6] as usize;
+                    let used = if e_ino == 0 { 0 } else { 8 + ((nl + 3) & !3) };
+                    if rec - used >= need {
+                        let (new_off, new_rec) = if e_ino == 0 {
+                            (off, rec)
+                        } else {
+                            line[off + 4..off + 6]
+                                .copy_from_slice(&(used as u16).to_le_bytes());
+                            (off + used, rec - used)
+                        };
+                        line[new_off..new_off + 4]
+                            .copy_from_slice(&(ino as u32).to_le_bytes());
+                        line[new_off + 4..new_off + 6]
+                            .copy_from_slice(&(new_rec as u16).to_le_bytes());
+                        line[new_off + 6] = name.len() as u8;
+                        line[new_off + 7] = 1; // EXT2_FT_REG_FILE
+                        line[new_off + 8..new_off + 8 + name.len()]
+                            .copy_from_slice(name.as_bytes());
+                        placed = true;
+                        break;
+                    }
+                    off += rec;
+                }
+            }
+            if placed {
+                return cache_flush(b).then_some(ino);
+            }
+            bn += 1;
+        }
+        None // directorio sin hueco
+    }
+
+    /// El read grande: reexporta el grant (del VFS) al blk... desde el
+    /// cap. 21, A TRAVÉS de la caché: cada bloque se trae una vez y las
+    /// relecturas salen de RAM. gcopy de la línea al grant del lector.
     fn read_big(&self, inode: &[u8; 128], off: u64, max: u64, gowner: u32, gid: u32) -> i64 {
         let size = u32le(inode, 4) as u64;
         if off >= size {
             return 0; // EOF
         }
         let want = max.min(size - off);
-        let bid = user::grant_forward(gowner, gid, agents::BLK, 0, want);
-        if bid < 0 {
-            return bid;
-        }
         let mut done = 0u64;
         while done < want {
             let pos = off + done;
             let (bn, in_blk) = (pos / BS, pos % BS);
             let chunk = (BS - in_blk).min(want - done);
             let ok = match self.file_block(inode, bn) {
-                Some(b) => {
-                    let mut m = Message::new(tag::BLK_READ_BIG);
-                    m.data[0] = b * BS + in_blk;
-                    m.data[1] = chunk;
-                    m.data[2] = bid as u64;
-                    m.data[3] = done; // offset dentro del grant
-                    let mut r = Message::new(0);
-                    user::call(agents::BLK, &m, &mut r) >= 0
-                        && r.tag == tag::BLK_READ_BIG_R
-                        && (r.data[0] as i64) > 0
-                }
+                Some(b) => match cache(b) {
+                    Some(line) => {
+                        let src = line[in_blk as usize..].as_ptr() as u64;
+                        user::gcopy(gowner, gid, done, src, chunk, true) >= 0
+                    }
+                    None => false,
+                },
                 None => {
-                    // Agujero: ceros al grant desde un buffer local.
                     let zeros = [0u8; 1024];
                     user::gcopy(gowner, gid, done, zeros.as_ptr() as u64, chunk, true) >= 0
                 }
@@ -180,12 +473,36 @@ impl Fs {
             }
             done += chunk;
         }
-        user::grant_revoke(bid as u32);
         if done == 0 {
-            -5 // -EIO: ni un byte
+            EIO
         } else {
             done as i64
         }
+    }
+
+    /// La escritura grande: trae del grant (del VFS) a un buffer propio
+    /// y escribe por bloques.
+    fn write_big(&self, ino: u64, off: u64, len: u64, gowner: u32, gid: u32) -> i64 {
+        let mut staging = [0u8; 1024];
+        let mut done = 0u64;
+        while done < len {
+            let n = (len - done).min(1024);
+            if user::gcopy(gowner, gid, done, staging.as_mut_ptr() as u64, n, false) < 0 {
+                break;
+            }
+            let w = self.write(ino, off + done, &staging[..n as usize]);
+            if w <= 0 {
+                if done == 0 {
+                    return w;
+                }
+                break;
+            }
+            done += w as u64;
+            if (w as u64) < n {
+                break; // sin sitio: escritura parcial
+            }
+        }
+        done as i64
     }
 
     /// Entrada n.º `n` del directorio `inode` (saltando . y ..).
@@ -267,7 +584,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             }
         }
     };
-    user::debug_print("[ext2] montado (ro)\n");
+    user::debug_print("[ext2] montado (rw, cache de 32 bloques)\n");
 
     let mut msg = Message::new(0);
     loop {
@@ -302,19 +619,48 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                         let n = fs.read(&inode, off, &mut buf[..max.min(32)]);
                         reply.put_bytes(&buf[..n]);
                     }
-                    None => reply.data[0] = (-5i64) as u64,
+                    None => reply.data[0] = EIO as u64,
                 }
             }
-            // El camino grande (cap. 15): reexportamos el grant del VFS al
-            // driver de disco, bloque a bloque — los sectores aterrizan en
-            // el buffer del proceso original SIN pasar por aquí.
+            tag::FWRITE => {
+                // data[0]=id, corr=offset (data[1] la ocupa el payload).
+                let ino = msg.data[0];
+                let off = msg.corr;
+                let mut buf = [0u8; 32];
+                let len = msg.get_bytes(&mut buf);
+                reply.tag = tag::FWRITE_R;
+                reply.data[0] = fs.write(ino, off, &buf[..len]) as u64;
+            }
+            tag::FWRITE_BIG => {
+                let (ino, off, len) = (msg.data[0], msg.data[1], msg.data[2]);
+                let gid = msg.data[3] as u32;
+                reply.tag = tag::FWRITE_BIG_R;
+                reply.data[0] = fs.write_big(ino, off, len, from, gid) as u64;
+            }
+            tag::FTRUNC => {
+                reply.tag = tag::FTRUNC_R;
+                reply.data[0] = if fs.truncate(msg.data[0]) { 0 } else { EIO as u64 };
+            }
+            tag::FCREATE => {
+                let mut buf = [0u8; 32];
+                let len = msg.get_bytes(&mut buf);
+                reply.tag = tag::FCREATE_R;
+                match core::str::from_utf8(&buf[..len]).ok().and_then(|p| fs.create(p)) {
+                    Some(ino) => {
+                        reply.data[0] = ino;
+                        reply.data[1] = 0; // tamaño
+                        reply.data[2] = 0; // no es directorio
+                    }
+                    None => reply.data[0] = ENOSPC as u64,
+                }
+            }
             tag::FREAD_BIG => {
                 let (ino, off, max) = (msg.data[0], msg.data[1], msg.data[2]);
                 let gid = msg.data[3] as u32;
                 reply.tag = tag::FREAD_BIG_R;
                 reply.data[0] = (match fs.inode(ino) {
                     Some(inode) => fs.read_big(&inode, off, max, from, gid),
-                    None => -5i64,
+                    None => EIO,
                 }) as u64;
             }
             tag::FREADDIR => {

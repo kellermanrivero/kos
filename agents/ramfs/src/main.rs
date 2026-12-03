@@ -138,6 +138,11 @@ pub extern "C" fn umain(initrd_va: u64, initrd_len: u64) -> ! {
                     None => reply.put_bytes(&[]), // no hay más
                 }
             }
+            // El initramfs es de solo lectura: la escritura vive en /disk.
+            tag::FWRITE | tag::FWRITE_BIG | tag::FTRUNC | tag::FCREATE => {
+                reply.tag = msg.tag + 1; // cada *_R es su petición + 1
+                reply.data[0] = (-30i64) as u64; // -EROFS
+            }
             _ => continue, // sin respuesta: vocabulario ajeno
         }
         user::send(from, &reply);
