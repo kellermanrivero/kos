@@ -203,6 +203,9 @@ fn syscall(frame: &mut TrapFrame) {
         sys::AGENT_REAP => {
             frame.x[0] = crate::task::sys_reap(frame.x[0]) as u64;
         }
+        sys::TIMER_SET => {
+            frame.x[0] = crate::task::sys_timer_set(frame.x[0]) as u64;
+        }
         sys::SIG_POST => {
             frame.x[0] = crate::signal::sys_sig_post(frame.x[0], frame.x[1]) as u64;
         }

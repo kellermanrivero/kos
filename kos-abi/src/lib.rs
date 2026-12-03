@@ -37,6 +37,8 @@ pub const ANY: u64 = u64::MAX;
 
 /// Tags reservados por el kernel.
 pub const TAG_NOTIFY: u32 = 0xFFFF_0001;
+/// Bit de notificación del timer (cap. 27): data[0] & (1<<63).
+pub const NOTIF_TIMER: u64 = 1 << 63;
 /// Un receive bloqueado fue interrumpido por una señal (cap. 20): el
 /// kernel devuelve este mensaje sintético en lugar de correo real.
 pub const TAG_INTR: u32 = 0xFFFF_0002;
@@ -66,6 +68,9 @@ pub mod sys {
     /// buffers que el dispositivo virtio lee por detrás del MMU).
     /// Solo agentes privilegiados.
     pub const ALLOC_DMA: u64 = 0x1021;
+    /// timer_set(ms): dentro de `ms` milisegundos, el kernel enciende el
+    /// bit 63 de notificaciones del llamador (cap. 27). 0 = cancelar.
+    pub const TIMER_SET: u64 = 0x1060;
     /// mem_info() → nº de marcos físicos libres. Instrumentación para la
     /// demo de copy-on-write (cap. 12): medir cuánto cuesta un fork.
     pub const MEM_INFO: u64 = 0x1030;
@@ -211,6 +216,11 @@ pub mod tag {
     /// → data[0]=IP propia, data[1]=IP del gateway, data[2]=IP del DNS.
     pub const NET_INFO: u32 = 0x94;
     pub const NET_INFO_R: u32 = 0x95;
+
+    /// Simulador de red mala (cap. 27): data[0]=n descarta 1 de cada n
+    /// segmentos de datos salientes (0 = red honesta). → NET_LOSS_R.
+    pub const NET_LOSS: u32 = 0xa0;
+    pub const NET_LOSS_R: u32 = 0xa1;
 
     // --- TCP, cliente y de una sola conexión (cap. 22) --------------------
     /// Conectar: data[0]=IP, data[1]=puerto. Se aparca hasta el apretón

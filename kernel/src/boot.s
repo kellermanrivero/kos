@@ -70,6 +70,11 @@ _start:
 .endm
 
 .Lel1:
+    // El contador genérico, legible desde EL0 (cap. 27): los agentes
+    // miden RTTs sin molestar al kernel.
+    mov     x1, #3                  // EL0PCTEN | EL0VCTEN
+    msr     cntkctl_el1, x1
+
     // FP/SIMD accesible desde EL0/EL1 (CPACR.FPEN = 0b11): musl usa NEON
     // en memcpy desde la primera instrucción. El kernel sigue siendo
     // softfloat; el estado FP se salva solo al cambiar de agente.
@@ -156,6 +161,8 @@ _start:
 secondary_entry:
     mov     x20, x0                 // tope de pila (física)
 
+    mov     x1, #3                  // contador visible en EL0 (cap. 27)
+    msr     cntkctl_el1, x1
     mov     x1, #(3 << 20)          // FP/SIMD para EL0/EL1
     msr     cpacr_el1, x1
 

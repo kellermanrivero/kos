@@ -7,6 +7,7 @@
  * vuelca la respuesta hasta el FIN del servidor. Un binario musl que no
  * conoce sockets: todo viaja en mensajes y grants. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -91,12 +92,23 @@ static unsigned resolve(const char *name) {
 }
 
 int main(int argc, char **argv) {
+    struct kmsg m = { 0 };
     if (argc < 2) {
         printf("uso: http <nombre> [/ruta]\n");
         return 1;
     }
     const char *host = argv[1];
     const char *path = argc > 2 ? argv[2] : "/";
+
+    /* http <host> <ruta> <n>: simulador de red mala — pierde 1 de cada n
+     * segmentos salientes y deja que el RTO los resucite (cap. 27). */
+    if (argc > 3) {
+        memset(&m, 0, sizeof m);
+        m.tag = 0xa0; /* NET_LOSS */
+        m.data[0] = (unsigned)atoi(argv[3]);
+        net_rpc(&m);
+        fprintf(stderr, "http: red mala activada (1 de cada %s se pierde)\n", argv[3]);
+    }
 
     unsigned ip = resolve(host);
     if (!ip) {
@@ -106,7 +118,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "http: %s -> %u.%u.%u.%u, conectando al 80...\n",
             host, ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
 
-    struct kmsg m = { 0 };
+    memset(&m, 0, sizeof m);
     m.tag = TCP_CONNECT;
     m.data[0] = ip;
     m.data[1] = 80;

@@ -117,6 +117,23 @@ pub fn alloc_dma(va: u64, len: u64) -> i64 {
     syscall3(crate::sys::ALLOC_DMA, va, len, 0)
 }
 
+/// Microsegundos desde el arranque (CNTVCT: el kernel abrió el contador
+/// a EL0 en el cap. 27). Para RTTs y curiosidad.
+pub fn now_us() -> u64 {
+    let (cnt, frq): (u64, u64);
+    unsafe {
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt);
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
+    }
+    cnt / (frq / 1_000_000).max(1)
+}
+
+/// Pide el despertador del kernel: en `ms` milisegundos, el bit 63 de
+/// notificaciones se enciende. 0 cancela.
+pub fn timer_set(ms: u64) -> i64 {
+    syscall3(crate::sys::TIMER_SET, ms, 0, 0)
+}
+
 pub fn debug_putc(c: u8) {
     syscall3(crate::sys::DEBUG_PUTC, c as u64, 0, 0);
 }

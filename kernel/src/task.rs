@@ -77,6 +77,9 @@ pub struct Agent {
     pub sig_restart: u64,
     /// Grants vigentes (cap. 15): permisos de copia sobre mi memoria.
     pub grants: [Option<crate::grant::Grant>; MAX_GRANTS_PER],
+    /// Despertador (cap. 27): ciclos CNTPCT a los que encender el bit 63
+    /// de notificaciones (0 = sin alarma).
+    pub timer_deadline: u64,
     /// Lock de memoria (cap. 24): serializa las mutaciones del aspace
     /// que pueden venir de OTRO core — el break_cow sin BKL del dueño
     /// contra el gcopy de un tercero. Orden pactado: BKL → mm → SHARED
@@ -188,6 +191,7 @@ pub fn init_idle() {
         sig_handlers: Box::new([0; 64]),
         sig_restart: 0,
         grants: [None; MAX_GRANTS_PER],
+        timer_deadline: 0,
         mm: crate::sync::SpinLock::new(()),
         kstack_pa: 0,
         }));
@@ -255,6 +259,7 @@ pub fn spawn_at(
         sig_handlers: Box::new([0; 64]),
         sig_restart: 0,
         grants: [None; MAX_GRANTS_PER],
+        timer_deadline: 0,
         mm: crate::sync::SpinLock::new(()),
         kstack_pa,
     }));
@@ -326,6 +331,7 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
         // Los grants son transitorios (viven dentro de una syscall):
         // el hijo no hereda ninguno.
         grants: [None; MAX_GRANTS_PER],
+        timer_deadline: 0,
         mm: crate::sync::SpinLock::new(()),
         kstack_pa,
     }));
@@ -451,9 +457,42 @@ pub fn schedule() {
     // Aquí "despertamos" cuando otro agente nos devuelve la CPU.
 }
 
+/// timer_set(ms): el despertador de los agentes (cap. 27). El tick de
+/// cualquier core revisa los plazos y enciende el bit 63.
+pub fn sys_timer_set(ms: u64) -> i64 {
+    let cur = current_id();
+    let table = agents();
+    let Some(a) = table[cur].as_mut() else { return kos_abi::EINVAL };
+    a.timer_deadline = if ms == 0 {
+        0
+    } else {
+        let frq = crate::cpu::read_sysreg!(cntfrq_el0);
+        crate::cpu::read_sysreg!(cntpct_el0) + ms * frq / 1000
+    };
+    0
+}
+
+/// Revisa los despertadores: llamado desde el tick (bajo el BKL).
+pub fn check_timers() {
+    let now = crate::cpu::read_sysreg!(cntpct_el0);
+    let table = agents();
+    for a in table.iter_mut().flatten() {
+        if a.timer_deadline != 0 && now >= a.timer_deadline && a.state != State::Dead {
+            a.timer_deadline = 0;
+            a.notif |= kos_abi::NOTIF_TIMER;
+            if let State::RecvBlocked(filter) = a.state {
+                if filter == kos_abi::ANY || filter == kos_abi::FROM_KERNEL as u64 {
+                    a.state = State::Ready;
+                }
+            }
+        }
+    }
+}
+
 /// Hook del timer: pide replanificación (se materializa al volver a EL0).
 pub fn on_tick() {
     NEED_RESCHED[cpu::cpu_id()].store(true, Ordering::Relaxed);
+    check_timers();
 }
 
 /// Si el tick lo pidió, replanifica. Se llama al final de una IRQ de EL0.

@@ -391,16 +391,36 @@ const RST: u8 = 0x04;
 const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 
+const SND_BUF: usize = 4096;
+
 struct Tcp {
     state: u8, // 0 cerrado, 1 SYN enviado, 2 establecido
     ip: u32,
     port: u16,
     lport: u16,
     snd_nxt: u32,
+    /// Primer byte aún sin reconocer: [snd_una, snd_nxt) vive en sbuf.
+    snd_una: u32,
     rcv_nxt: u32,
     ring: [u8; TCP_RING],
     rd: usize,
     len: usize,
+    /// Copia de lo no reconocido, indexada por seq % SND_BUF: la materia
+    /// prima de la retransmisión (cap. 27).
+    sbuf: [u8; SND_BUF],
+    // RTT según RFC 6298, en microsegundos. Karn: no muestrear reenvíos.
+    srtt: u64,
+    rttvar: u64,
+    rto: u64,
+    rto_deadline: u64, // us; 0 = sin alarma lógica
+    sample_seq: u32,
+    sample_t0: u64,
+    sample_ok: bool,
+    syn_tries: u32,
+    retrans: u64,
+    // El simulador de red mala: descartar 1 de cada N segmentos de datos.
+    loss_every: u32,
+    loss_ctr: u32,
     peer_fin: bool,
     parked_connect: Option<u32>,
     parked_recv: Option<(u32, u32, usize)>, // (quién, grant, capacidad)
@@ -412,10 +432,23 @@ static mut TCPC: Tcp = Tcp {
     port: 0,
     lport: 0xC000,
     snd_nxt: 0,
+    snd_una: 0,
     rcv_nxt: 0,
     ring: [0; TCP_RING],
     rd: 0,
     len: 0,
+    sbuf: [0; SND_BUF],
+    srtt: 0,
+    rttvar: 0,
+    rto: 500_000,
+    rto_deadline: 0,
+    sample_seq: 0,
+    sample_t0: 0,
+    sample_ok: false,
+    syn_tries: 0,
+    retrans: 0,
+    loss_every: 0,
+    loss_ctr: 0,
     peer_fin: false,
     parked_connect: None,
     parked_recv: None,
@@ -431,9 +464,18 @@ fn reply1(who: u32, tag: u32, v: u64) {
     user::send(who, &r);
 }
 
-/// Construye y transmite un segmento TCP de la conexión actual.
-fn tcp_output(net: &mut Net, flags: u8, payload: &[u8]) -> bool {
+/// Construye y transmite un segmento TCP de la conexión actual, con el
+/// número de secuencia dado (los reenvíos usan snd_una; lo nuevo, snd_nxt).
+fn tcp_output(net: &mut Net, flags: u8, seq: u32, payload: &[u8]) -> bool {
     let t = tcp();
+    // El simulador de red mala (cap. 27): solo pierde segmentos CON datos.
+    if !payload.is_empty() && t.loss_every > 0 {
+        t.loss_ctr += 1;
+        if t.loss_ctr % t.loss_every == 1 || t.loss_every == 1 {
+            user::debug_print("[net] (segmento perdido a proposito)\n");
+            return true; // fingimos haberlo enviado: que lo cure el RTO
+        }
+    }
     let Some(dst_mac) = next_hop_mac(net, t.ip) else { return false };
     let opt = if flags & SYN != 0 { 4 } else { 0 }; // opción MSS en el SYN
     let th = 20 + opt;
@@ -445,7 +487,7 @@ fn tcp_output(net: &mut Net, flags: u8, payload: &[u8]) -> bool {
     let o = 34;
     f[o..o + 2].copy_from_slice(&be16(t.lport));
     f[o + 2..o + 4].copy_from_slice(&be16(t.port));
-    f[o + 4..o + 8].copy_from_slice(&t.snd_nxt.to_be_bytes());
+    f[o + 4..o + 8].copy_from_slice(&seq.to_be_bytes());
     let ackno = if flags & ACK != 0 { t.rcv_nxt } else { 0 };
     f[o + 8..o + 12].copy_from_slice(&ackno.to_be_bytes());
     f[o + 12] = ((th / 4) as u8) << 4;
@@ -470,6 +512,72 @@ fn tcp_output(net: &mut Net, flags: u8, payload: &[u8]) -> bool {
     f[o + 16..o + 18].copy_from_slice(&ck.to_be_bytes());
     net.tx(14 + ip_len);
     true
+}
+
+/// RFC 6298 en enteros: SRTT/RTTVAR y el RTO con sus abrazaderas.
+fn rtt_update(rtt: u64) {
+    let t = tcp();
+    if t.srtt == 0 {
+        t.srtt = rtt;
+        t.rttvar = rtt / 2;
+    } else {
+        t.rttvar = (3 * t.rttvar + t.srtt.abs_diff(rtt)) / 4;
+        t.srtt = (7 * t.srtt + rtt) / 8;
+    }
+    t.rto = (t.srtt + (4 * t.rttvar).max(10_000)).clamp(50_000, 3_000_000);
+}
+
+/// Arma la alarma lógica y el despertador del kernel.
+fn arm_rto() {
+    let t = tcp();
+    t.rto_deadline = user::now_us() + t.rto;
+    user::timer_set((t.rto / 1000).max(10));
+}
+
+/// El despertador sonó (o lo comprobamos de pasada): ¿hay que reenviar?
+fn tcp_timer_fire(net: &mut Net) {
+    let now = user::now_us();
+    let t = tcp();
+    if t.rto_deadline == 0 || now < t.rto_deadline {
+        return;
+    }
+    if t.state == 1 {
+        // El SYN se perdió. Reintentar con paciencia decreciente.
+        if t.syn_tries >= 4 {
+            t.state = 0;
+            t.rto_deadline = 0;
+            if let Some(who) = t.parked_connect.take() {
+                reply1(who, tag::TCP_CONNECT_R, (-110i64) as u64); // ETIMEDOUT
+            }
+            return;
+        }
+        t.syn_tries += 1;
+        t.retrans += 1;
+        let seq = t.snd_una;
+        user::debug_print("[net] RTO: reintentando el SYN\n");
+        tcp_output(net, SYN, seq, &[]);
+        tcp().rto = (tcp().rto * 2).min(3_000_000);
+        arm_rto();
+        return;
+    }
+    if t.state == 2 && t.snd_una != t.snd_nxt {
+        // Reenviar un MSS desde snd_una, con backoff y sin muestrear (Karn).
+        let unacked = t.snd_nxt.wrapping_sub(t.snd_una) as usize;
+        let n = unacked.min(MSS);
+        let mut staging = [0u8; MSS];
+        for i in 0..n {
+            staging[i] = t.sbuf[(t.snd_una as usize + i) % SND_BUF];
+        }
+        t.retrans += 1;
+        t.sample_ok = false;
+        let seq = t.snd_una;
+        user::debug_print("[net] RTO: retransmitiendo datos\n");
+        tcp_output(net, PSH | ACK, seq, &staging[..n]);
+        tcp().rto = (tcp().rto * 2).min(3_000_000);
+        arm_rto();
+    } else {
+        t.rto_deadline = 0;
+    }
 }
 
 /// Entrega datos del anillo al RECV aparcado, si lo hay.
@@ -535,9 +643,17 @@ fn tcp_input(net: &mut Net, f: &[u8], len: usize) {
 
     if t.state == 1 && flags & (SYN | ACK) == SYN | ACK {
         t.rcv_nxt = seq.wrapping_add(1);
+        t.snd_una = t.snd_nxt; // el SYN quedó reconocido
         t.state = 2;
-        tcp_output(net, ACK, &[]); // el tercer apretón
-        if let Some(who) = t.parked_connect.take() {
+        t.rto_deadline = 0;
+        // El apretón mismo es una muestra de RTT de regalo.
+        if t.sample_ok {
+            rtt_update(user::now_us().saturating_sub(t.sample_t0));
+            tcp().sample_ok = false;
+        }
+        let ackseq = tcp().snd_nxt;
+        tcp_output(net, ACK, ackseq, &[]); // el tercer apretón
+        if let Some(who) = tcp().parked_connect.take() {
             reply1(who, tag::TCP_CONNECT_R, 0);
         }
         return;
@@ -545,6 +661,27 @@ fn tcp_input(net: &mut Net, f: &[u8], len: usize) {
     if t.state != 2 {
         return;
     }
+
+    // Procesar el ACK: avanzar snd_una, muestrear RTT, soltar la alarma.
+    if flags & ACK != 0 {
+        let ack = rd32(f, o + 8);
+        let adv = ack.wrapping_sub(t.snd_una);
+        if adv > 0 && adv <= t.snd_nxt.wrapping_sub(t.snd_una) {
+            if t.sample_ok && ack.wrapping_sub(t.sample_seq) as i32 >= 0 {
+                rtt_update(user::now_us().saturating_sub(t.sample_t0));
+                tcp().sample_ok = false;
+            }
+            let t = tcp();
+            t.snd_una = ack;
+            if t.snd_una == t.snd_nxt {
+                t.rto_deadline = 0;
+                user::timer_set(0);
+            } else {
+                arm_rto();
+            }
+        }
+    }
+    let t = tcp();
 
     let mut progress = false;
     if plen > 0 && seq == t.rcv_nxt {
@@ -565,7 +702,8 @@ fn tcp_input(net: &mut Net, f: &[u8], len: usize) {
         progress = true;
     }
     if progress || plen > 0 {
-        tcp_output(net, ACK, &[]); // ACK nuevo, o re-ACK de duplicados
+        let seq = tcp().snd_nxt;
+        tcp_output(net, ACK, seq, &[]); // ACK nuevo, o re-ACK de duplicados
     }
     tcp_pump();
 }
@@ -653,6 +791,13 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
         // Mirar el anillo antes de dormirse: una notificación consumida
         // dentro de tx() pudo traer también paquetes (wakeup perdido).
         poll_rx(&mut net);
+        // Y lo mismo con la alarma: comprobarla y re-armarla por si su
+        // notificación se la tragó una espera de transmisión.
+        tcp_timer_fire(&mut net);
+        if tcp().rto_deadline != 0 {
+            let now = user::now_us();
+            user::timer_set((tcp().rto_deadline.saturating_sub(now) / 1000).max(10));
+        }
         let from = user::receive(ANY, &mut msg);
         if from < 0 {
             continue;
@@ -660,6 +805,9 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
         if from as u32 == FROM_KERNEL && msg.tag == TAG_NOTIFY {
             net.irq_drain();
             poll_rx(&mut net);
+            if msg.data[0] & kos_abi::NOTIF_TIMER != 0 {
+                tcp_timer_fire(&mut net);
+            }
             continue;
         }
         let from = from as u32;
@@ -710,19 +858,31 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                 t.port = msg.data[1] as u16;
                 t.lport = t.lport.wrapping_add(1).max(0xC000); // puerto nuevo por conexión
                 t.snd_nxt = 0x4b4f_0000;
+                t.snd_una = 0x4b4f_0000;
                 t.rcv_nxt = 0;
                 t.rd = 0;
                 t.len = 0;
                 t.peer_fin = false;
                 t.parked_recv = None;
+                t.srtt = 0;
+                t.rttvar = 0;
+                t.rto = 500_000;
+                t.syn_tries = 0;
+                t.retrans = 0;
+                t.sample_seq = t.snd_nxt.wrapping_add(1);
+                t.sample_t0 = user::now_us();
+                t.sample_ok = true; // el SYN/ACK será la primera muestra
                 t.state = 1;
-                if !tcp_output(&mut net, SYN, &[]) {
-                    t.state = 0;
+                let iss = t.snd_nxt;
+                if !tcp_output(&mut net, SYN, iss, &[]) {
+                    tcp().state = 0;
                     reply1(from, tag::TCP_CONNECT_R, (-113i64) as u64);
                     continue;
                 }
+                let t = tcp();
                 t.snd_nxt = t.snd_nxt.wrapping_add(1); // el SYN ocupa un número
                 t.parked_connect = Some(from); // contestamos con el SYN/ACK
+                arm_rto();
                 continue;
             }
 
@@ -736,15 +896,34 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                 let mut staging = [0u8; MSS];
                 let mut done = 0u64;
                 while done < len {
-                    let n = ((len - done) as usize).min(MSS);
+                    let t = tcp();
+                    let in_flight = t.snd_nxt.wrapping_sub(t.snd_una) as usize;
+                    let n = ((len - done) as usize).min(MSS).min(SND_BUF - in_flight);
+                    if n == 0 {
+                        break; // buffer de reenvío lleno: escritura parcial
+                    }
                     if user::gcopy(from, gid, done, staging.as_mut_ptr() as u64, n as u64, false) < 0 {
                         break;
                     }
-                    if !tcp_output(&mut net, PSH | ACK, &staging[..n]) {
+                    // Guardar ANTES de transmitir: si se pierde, de aquí renace.
+                    for i in 0..n {
+                        let idx = (t.snd_nxt as usize + i) % SND_BUF;
+                        t.sbuf[idx] = staging[i];
+                    }
+                    if !t.sample_ok {
+                        t.sample_seq = t.snd_nxt.wrapping_add(n as u32);
+                        t.sample_t0 = user::now_us();
+                        t.sample_ok = true;
+                    }
+                    let seq = t.snd_nxt;
+                    if !tcp_output(&mut net, PSH | ACK, seq, &staging[..n]) {
                         break;
                     }
                     tcp().snd_nxt = tcp().snd_nxt.wrapping_add(n as u32);
                     done += n as u64;
+                }
+                if tcp().snd_una != tcp().snd_nxt {
+                    arm_rto();
                 }
                 reply1(from, tag::TCP_SEND_R, done);
                 continue;
@@ -768,14 +947,28 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
             }
 
             tag::TCP_CLOSE => {
+                if tcp().state == 2 {
+                    let seq = tcp().snd_nxt;
+                    tcp_output(&mut net, FIN | ACK, seq, &[]);
+                }
                 let t = tcp();
-                if t.state == 2 {
-                    tcp_output(&mut net, FIN | ACK, &[]);
+                if t.retrans > 0 {
+                    user::debug_print("[net] conexion cerrada con retransmisiones\n");
                 }
                 t.state = 0;
+                t.rto_deadline = 0;
+                user::timer_set(0);
                 t.parked_connect = None;
                 t.parked_recv = None;
                 reply1(from, tag::TCP_CLOSE_R, 0);
+                continue;
+            }
+
+            tag::NET_LOSS => {
+                let t = tcp();
+                t.loss_every = msg.data[0] as u32;
+                t.loss_ctr = 0;
+                reply1(from, tag::NET_LOSS_R, 0);
                 continue;
             }
             _ => continue,
