@@ -130,7 +130,7 @@ pub fn build_image(elf_bytes: &[u8]) -> Option<(AddrSpace, u64, u64)> {
 /// El marco físico (único, global) de la sigpage, creado al primer uso:
 ///   mov x8, #139   (rt_sigreturn)
 ///   svc #0
-fn sigpage_pa() -> u64 {
+pub fn sigpage_pa() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
     static PA: AtomicU64 = AtomicU64::new(0);
     let mut pa = PA.load(Ordering::Relaxed);

@@ -34,5 +34,6 @@
 - [La tabla de montajes: un mount de verdad](cap29-montajes.md)
 - [Migración: un actor se muda de silo](cap30-migracion.md)
 - [El directorio de grains: nadie pregunta dónde](cap31-el-directorio.md)
+- [El cargador emigra: exec como política](cap32-el-cargador-emigra.md)
 
 [Epílogo](epilogo.md)

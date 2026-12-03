@@ -637,41 +637,6 @@ fn read_cstr64(va: u64) -> Option<([u8; 64], usize)> {
     Some((buf, 63))
 }
 
-/// Lee el binario entero vía VFS (en trozos de 32 bytes — honesto y
-/// suficiente: un sh estático tarda décimas de segundo).
-fn slurp_via_vfs(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
-    let mut open = Message::new(tag::OPEN);
-    open.put_bytes(path);
-    let fd = vfs_rpc(open).data[0] as i64;
-    if fd < 0 {
-        return None;
-    }
-    let mut stat = Message::new(tag::STAT);
-    stat.data[0] = fd as u64;
-    let size = vfs_rpc(stat).data[0] as usize;
-
-    let mut out = alloc::vec::Vec::with_capacity(size);
-    loop {
-        let mut rd = Message::new(tag::READ);
-        rd.data[0] = fd as u64;
-        rd.data[2] = 32;
-        let r = vfs_rpc(rd);
-        if (r.data[0] as i64) < 0 {
-            break;
-        }
-        let mut bytes = [0u8; 32];
-        let n = r.get_bytes(&mut bytes);
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&bytes[..n]);
-    }
-    let mut close = Message::new(tag::CLOSE);
-    close.data[0] = fd as u64;
-    let _ = vfs_rpc(close);
-    Some(out)
-}
-
 /// execve(path, argv, envp): la metamorfosis.
 fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64) -> i64 {
     let (pbuf, plen) = match read_cstr(path_va) {
@@ -699,10 +664,25 @@ fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64) -> i64 {
         argc += 1;
     }
 
-    let Some(file) = slurp_via_vfs(path) else { return -2 }; // -ENOENT
-    let Some((mut asp, entry, image_end)) = crate::bootimg::build_image(&file) else {
-        return -8; // -ENOEXEC
+    // Desde el cap. 32, el cargador es POLÍTICA y vive en el PEA: el
+    // puente solo pide la imagen y recoge el dominio aparcado.
+    let mut req = Message::new(tag::EXEC_REQ);
+    req.put_bytes(path);
+    let r = pea_rpc(req);
+    let handle = r.data[0] as i64;
+    if r.tag != tag::EXEC_R || handle < 0 {
+        return if handle < 0 { handle } else { -8 }; // -ENOEXEC
+    }
+    let (entry, image_end) = (r.data[1], r.data[2]);
+    let Some(mut asp) = crate::parking::take(handle as u64) else {
+        return -8;
     };
+    // El mecanismo remata lo que la política no debe tocar: la sigpage.
+    asp.map(
+        crate::aspace::SIGPAGE_VA,
+        crate::bootimg::sigpage_pa(),
+        crate::aspace::Perms::UserCode,
+    );
 
     // La pila nueva, musl-correcta.
     let mut args: [&str; 16] = [""; 16];

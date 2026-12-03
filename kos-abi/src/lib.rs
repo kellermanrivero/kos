@@ -68,6 +68,18 @@ pub mod sys {
     /// buffers que el dispositivo virtio lee por detrás del MMU).
     /// Solo agentes privilegiados.
     pub const ALLOC_DMA: u64 = 0x1021;
+    /// Dominios aparcados (cap. 32): el cargador vive en el PEA, el
+    /// kernel solo presta el mecanismo. Solo privilegiados.
+    /// as_new() → handle de un espacio de direcciones en construcción.
+    pub const AS_NEW: u64 = 0x1070;
+    /// as_map(handle, va, len, perms): 0=RO, 1=RW, 2=RX — W+X es
+    /// IRREPRESENTABLE en la codificación: el invariante vive aquí.
+    pub const AS_MAP: u64 = 0x1071;
+    /// as_write(handle, va, src_va, len): copia del dominio del llamador
+    /// al aparcado.
+    pub const AS_WRITE: u64 = 0x1072;
+    /// as_free(handle): abortar una construcción.
+    pub const AS_FREE: u64 = 0x1073;
     /// timer_set(ms): dentro de `ms` milisegundos, el kernel enciende el
     /// bit 63 de notificaciones del llamador (cap. 27). 0 = cancelar.
     pub const TIMER_SET: u64 = 0x1060;
@@ -100,6 +112,10 @@ pub mod sys {
 pub const ESRCH: i64 = -3; // ese agente no existe
 pub const EINVAL: i64 = -22;
 pub const EPERM: i64 = -1;
+
+/// Donde vive la pila de todo programa (la comparten kernel y PEA).
+pub const STACK_TOP: u64 = 0x8000_0000;
+pub const STACK_PAGES: u64 = 16;
 
 /// Identidades conocidas: los agentes del sistema viven en slots fijos,
 /// como los "well-known grains" de Orleans. El 0 es el idle del kernel.
@@ -190,6 +206,13 @@ pub mod tag {
     /// Desmontar: bytes=prefijo. → 0/-errno.
     pub const UMOUNT: u32 = 0xa6;
     pub const UMOUNT_R: u32 = 0xa7;
+
+    // --- exec como servicio (cap. 32) ---------------------------------------
+    /// Puente → PEA: "constrúyeme la imagen de este binario".
+    /// bytes=ruta. → EXEC_R: data[0]=handle o -errno, data[1]=entry,
+    /// data[2]=fin de imagen.
+    pub const EXEC_REQ: u32 = 0xae;
+    pub const EXEC_R: u32 = 0xaf;
 
     // --- El directorio de grains (cap. 31) ----------------------------------
     /// ¿En qué silo vive este nombre? bytes=nombre, data[0]=pista (0 =

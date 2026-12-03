@@ -7,7 +7,7 @@
 extern crate alloc;
 
 pub use kos_fmt::cpio;
-pub mod elf;
+pub use kos_fmt::elf;
 pub mod fdt;
 pub mod hw;
 pub mod mm;

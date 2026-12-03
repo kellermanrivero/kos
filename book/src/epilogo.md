@@ -99,11 +99,16 @@ verdad), ~~buzones por actor~~ (28: el DOWN por fin es un mensaje),
 ~~segundo disco y mount de verdad~~ (29: montar es dar nombre), y
 ~~migración de actores entre silos~~ (30: 48 bytes de mudanza).
 
-Quedan en pie, deliberadamente: la curva de `syscalls` en una placa
-ARM real (24 — requiere silicio que este libro no presume), y el VM
-server fuera del kernel — la última gran frontera de MINIX que
-nuestro kernel, con su memoria ya pequeña (COW, grants y poco más),
-deja como tesis de máster del lector. Y la pieza nueva que el cap. 30
-dejó señalada: el directorio de grains.
+Y los capítulos 31 y 32 fueron a por los dos señalados: ~~el
+directorio de grains~~ (31: preguntar es colocar; la ubicación,
+degradada a detalle) y ~~la mitad honesta del VM server~~ (32: el
+cargador de exec emigró al PEA; el kernel ya no sabe deletrear ELF —
+ni W+X).
+
+Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
+la curva de `syscalls` en silicio real (24), y la otra mitad del VM
+server — tablas de páginas y pagers en espacio de usuario, la tesis
+de MINIX con todas sus consecuencias. Treinta y tres capítulos de
+herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

@@ -19,10 +19,158 @@
 #![no_std]
 #![no_main]
 
-use kos_abi::{tag, user, Message, ANY};
+use kos_abi::{agents, tag, user, Message, ANY, STACK_PAGES, STACK_TOP};
+use kos_fmt::elf::{Elf, PF_W, PF_X};
 
 const MAX: usize = 64;
 const ECHILD: i64 = -10;
+
+// ------------------------------ el cargador (cap. 32) -------------------
+//
+// El exec es POLÍTICA de procesos, y por fin vive donde le toca. El PEA
+// lee el binario por el VFS (grants del cap. 15), decide el layout (la
+// unión de permisos por página del cap. 7, ahora en espacio de usuario)
+// y construye la imagen en un dominio APARCADO del kernel (as_*). El
+// kernel ya no sabe qué es un ELF: solo mapea, copia y vigila que W+X
+// siga siendo imposible de deletrear.
+
+const BIN_MAX: usize = 512 * 1024;
+static mut BIN: [u8; BIN_MAX] = [0; BIN_MAX];
+
+fn vfs_call(m: &Message) -> Option<Message> {
+    let mut r = Message::new(0);
+    (user::call(agents::VFS, m, &mut r) >= 0).then_some(r)
+}
+
+/// Lee el binario entero al buffer. Devuelve su tamaño o -errno.
+fn slurp(path: &[u8]) -> i64 {
+    let bin = unsafe { &mut *core::ptr::addr_of_mut!(BIN) };
+    let mut open = Message::new(tag::OPEN);
+    open.put_bytes(path);
+    let fd = match vfs_call(&open) {
+        Some(r) => r.data[0] as i64,
+        None => return -5,
+    };
+    if fd < 0 {
+        return fd;
+    }
+    // READ_BIG deposita en el offset 0 del grant: la ventana otorgada
+    // AVANZA con cada tramo (un grant por vuelta, nada que recolocar).
+    let mut total = 0usize;
+    loop {
+        let gid = user::grant(
+            agents::VFS,
+            unsafe { bin.as_mut_ptr().add(total) } as u64,
+            (BIN_MAX - total) as u64,
+            true,
+        );
+        if gid < 0 {
+            break;
+        }
+        let mut rd = Message::new(tag::READ_BIG);
+        rd.data[0] = fd as u64;
+        rd.data[1] = (BIN_MAX - total) as u64;
+        rd.data[2] = gid as u64;
+        let n = match vfs_call(&rd) {
+            Some(r) => r.data[0] as i64,
+            None => -5,
+        };
+        user::grant_revoke(gid as u32);
+        if n <= 0 {
+            break;
+        }
+        total += n as usize;
+        if total >= BIN_MAX {
+            break;
+        }
+    }
+    let mut close = Message::new(tag::CLOSE);
+    close.data[0] = fd as u64;
+    let _ = vfs_call(&close);
+    total as i64
+}
+
+/// Construye la imagen en un dominio aparcado. → (handle, entry, fin).
+fn build_exec(path: &[u8]) -> Result<(u64, u64, u64), i64> {
+    let size = slurp(path);
+    if size <= 0 {
+        return Err(if size < 0 { size } else { -2 });
+    }
+    let bin = unsafe { &*core::ptr::addr_of!(BIN) };
+    let Ok(elf) = Elf::parse(&bin[..size as usize]) else {
+        return Err(-8); // ENOEXEC
+    };
+
+    let handle = user::as_new();
+    if handle < 0 {
+        return Err(handle);
+    }
+    let h = handle as u64;
+
+    // La unión de permisos por página (la lección del cap. 7, ahora como
+    // política de usuario): dos pasadas sobre una tabla pequeña.
+    const PG: u64 = 4096;
+    const MAXPAG: usize = 512; // imágenes de hasta 2 MB de extensión
+    let mut pages = [(0u64, 0u32); MAXPAG];
+    let mut npages = 0usize;
+    let mut image_end = 0u64;
+    for seg in elf.load_segments() {
+        if seg.memsz == 0 {
+            continue;
+        }
+        image_end = image_end.max(seg.vaddr + seg.memsz);
+        let mut p = seg.vaddr & !(PG - 1);
+        let end = (seg.vaddr + seg.memsz + PG - 1) & !(PG - 1);
+        while p < end {
+            match pages[..npages].iter_mut().find(|(va, _)| *va == p) {
+                Some((_, f)) => *f |= seg.flags,
+                None => {
+                    if npages == MAXPAG {
+                        user::as_free(h);
+                        return Err(-8);
+                    }
+                    pages[npages] = (p, seg.flags);
+                    npages += 1;
+                }
+            }
+            p += PG;
+        }
+    }
+    for &(va, flags) in &pages[..npages] {
+        if flags & PF_X != 0 && flags & PF_W != 0 {
+            user::as_free(h);
+            return Err(-8); // W+X: no en esta casa (y el kernel tampoco
+                            // sabría deletrearlo)
+        }
+        let perms = if flags & PF_X != 0 {
+            2
+        } else if flags & PF_W != 0 {
+            1
+        } else {
+            0
+        };
+        if user::as_map(h, va, PG, perms) < 0 {
+            user::as_free(h);
+            return Err(-8);
+        }
+    }
+    for seg in elf.load_segments() {
+        if seg.filesz == 0 {
+            continue;
+        }
+        let data = &bin[seg.offset as usize..(seg.offset + seg.filesz) as usize];
+        if user::as_write(h, seg.vaddr, data) < 0 {
+            user::as_free(h);
+            return Err(-8);
+        }
+    }
+    // La pila también es decisión del cargador.
+    if user::as_map(h, STACK_TOP - STACK_PAGES * PG, STACK_PAGES * PG, 1) < 0 {
+        user::as_free(h);
+        return Err(-8);
+    }
+    Ok((h, elf.entry, image_end))
+}
 
 /// parent[i] = padre del agente i (0 = sin registrar).
 static mut PARENT: [u32; MAX] = [0; MAX];
@@ -190,6 +338,23 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 waiting()[from as usize % MAX] = false;
                 let mut r = Message::new(tag::RPC_ABORT_R);
                 r.corr = msg.corr;
+                user::send(from, &r);
+            }
+
+            // El servicio de exec (cap. 32): el puente pide, el PEA carga.
+            tag::EXEC_REQ => {
+                let mut path = [0u8; 32];
+                let len = msg.get_bytes(&mut path);
+                let mut r = Message::new(tag::EXEC_R);
+                r.corr = msg.corr;
+                match build_exec(&path[..len]) {
+                    Ok((h, entry, end)) => {
+                        r.data[0] = h;
+                        r.data[1] = entry;
+                        r.data[2] = end;
+                    }
+                    Err(e) => r.data[0] = e as u64,
+                }
                 user::send(from, &r);
             }
 

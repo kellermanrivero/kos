@@ -203,6 +203,21 @@ fn syscall(frame: &mut TrapFrame) {
         sys::AGENT_REAP => {
             frame.x[0] = crate::task::sys_reap(frame.x[0]) as u64;
         }
+        // Dominios aparcados (cap. 32): el cargador del PEA.
+        sys::AS_NEW => frame.x[0] = crate::parking::sys_as_new() as u64,
+        sys::AS_MAP => {
+            frame.x[0] =
+                crate::parking::sys_as_map(frame.x[0], frame.x[1], frame.x[2], frame.x[3]) as u64;
+        }
+        sys::AS_WRITE => {
+            frame.x[0] = crate::parking::sys_as_write(
+                frame.x[0],
+                frame.x[1],
+                frame.x[2],
+                frame.x[3],
+            ) as u64;
+        }
+        sys::AS_FREE => frame.x[0] = crate::parking::sys_as_free(frame.x[0]) as u64,
         sys::TIMER_SET => {
             frame.x[0] = crate::task::sys_timer_set(frame.x[0]) as u64;
         }

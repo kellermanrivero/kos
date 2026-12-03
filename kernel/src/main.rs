@@ -16,6 +16,7 @@ pub mod gic;
 pub mod grant;
 pub mod heap;
 pub mod ipc;
+pub mod parking;
 pub mod signal;
 pub mod sync;
 pub mod task;

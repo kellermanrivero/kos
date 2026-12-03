@@ -196,6 +196,9 @@ impl Net {
         // antes de dormirse (la cicatriz del wakeup perdido, cap. 17).
         let mut msg = Message::new(0);
         while dma_read::<u16>(TX_RING + 4096 + 2) == self.tx_used {
+            // Despertador defensivo (cap. 32): si la IRQ se pierde en una
+            // carrera, el timer convierte la espera eterna en un sondeo.
+            user::timer_set(5);
             user::receive(FROM_KERNEL as u64, &mut msg);
             self.irq_drain();
         }
@@ -352,6 +355,9 @@ fn next_hop_mac(net: &mut Net, dst_ip: u32) -> Option<[u8; 6]> {
             if arp_cache().iter().any(|e| e.0 == want && e.2) {
                 break;
             }
+            // Despertador defensivo (cicatriz del cap. 32): jamás esperar
+            // al hardware sin alarma — un wakeup perdido sería eterno.
+            user::timer_set(5);
             user::receive(FROM_KERNEL as u64, &mut msg);
             net.irq_drain();
         }

@@ -128,6 +128,20 @@ pub fn now_us() -> u64 {
     cnt / (frq / 1_000_000).max(1)
 }
 
+/// Dominios aparcados (cap. 32; solo privilegiados — los usa el PEA).
+pub fn as_new() -> i64 {
+    syscall3(crate::sys::AS_NEW, 0, 0, 0)
+}
+pub fn as_map(handle: u64, va: u64, len: u64, perms: u64) -> i64 {
+    syscall6(crate::sys::AS_MAP, handle, va, len, perms, 0, 0)
+}
+pub fn as_write(handle: u64, va: u64, src: &[u8]) -> i64 {
+    syscall6(crate::sys::AS_WRITE, handle, va, src.as_ptr() as u64, src.len() as u64, 0, 0)
+}
+pub fn as_free(handle: u64) -> i64 {
+    syscall3(crate::sys::AS_FREE, handle, 0, 0)
+}
+
 /// Pide el despertador del kernel: en `ms` milisegundos, el bit 63 de
 /// notificaciones se enciende. 0 cancela.
 pub fn timer_set(ms: u64) -> i64 {

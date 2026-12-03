@@ -8,3 +8,4 @@ build = "../build_user.rs"
 
 [dependencies]
 kos-abi = { path = "../../kos-abi", features = ["user"] }
+kos-fmt = { path = "../../kos-fmt" }
