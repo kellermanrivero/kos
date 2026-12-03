@@ -16,7 +16,6 @@ const SYS_GETCWD: u64 = 17;
 const SYS_DUP: u64 = 23;
 const SYS_CHDIR: u64 = 49;
 const SYS_DUP3: u64 = 24;
-const SYS_IOCTL: u64 = 29;
 const SYS_PIPE2: u64 = 59;
 const SYS_MKDIRAT: u64 = 34;
 const SYS_UNLINKAT: u64 = 35;
@@ -33,7 +32,6 @@ const SYS_FSTAT: u64 = 80;
 const SYS_EXIT: u64 = 93;
 const SYS_EXIT_GROUP: u64 = 94;
 const SYS_SET_TID_ADDRESS: u64 = 96;
-const SYS_FCNTL: u64 = 25;
 const SYS_BRK: u64 = 214;
 const SYS_MUNMAP: u64 = 215;
 const SYS_MMAP: u64 = 222;
@@ -85,10 +83,45 @@ const SYS_CLONE: u64 = 220;
 const SYS_EXECVE: u64 = 221;
 const SYS_WAIT4: u64 = 260;
 
+/// El strace de la casa (cap. 38): agente bajo vigilancia (0 = nadie).
+/// Se arma a mano desde donde haga falta — p. ej. en sys_execve cuando la
+/// ruta termina en el binario sospechoso — y el puente vuelca cada syscall
+/// con argumentos y retorno. Así se cazó al carril rápido mintiendo sobre
+/// fcntl: la herramienta queda para el siguiente misterio.
+pub static STRACE_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// Despacho del puente. Devuelve el valor para x0 del llamador.
 pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
     let n = frame.x[8];
     let (a0, a1, a2) = (frame.x[0], frame.x[1], frame.x[2]);
+    let traced = STRACE_ID.load(core::sync::atomic::Ordering::Relaxed)
+        == task::current_id() as u64;
+    let r = linux_syscall_inner(frame, n, a0, a1, a2);
+    if traced && n != 64 && n != 63 {
+        // Para las syscalls con ruta (openat 56, newfstatat 79, unlinkat 35,
+        // faccessat 48, readlinkat 78), el segundo argumento es la ruta.
+        let path_va = match n {
+            56 | 79 | 35 | 48 | 78 => a1,
+            _ => 0,
+        };
+        let mut pbuf = [0u8; 64];
+        let mut plen = 0;
+        if path_va != 0 {
+            if copy_from_user_pub(path_va, &mut pbuf) {
+                plen = pbuf.iter().position(|&b| b == 0).unwrap_or(64);
+            }
+        }
+        let path = core::str::from_utf8(&pbuf[..plen]).unwrap_or("?");
+        println!(
+            "[strace] {}({:#x}, {:#x}, {:#x}, {:#x}) \"{}\" = {}",
+            name(n), a0, a1, a2, frame.x[3], path, r
+        );
+    }
+    r
+}
+
+fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     match n {
         SYS_CLONE => sys_fork(frame, a1),
         SYS_EXECVE => sys_execve(frame, a0, a1),
@@ -143,9 +176,29 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
         }
         278 => sys_getrandom(a0, a1), // entropía del agente rng (cap. 33)
         65 => sys_readv(a0, a1, a2 as usize),
-        78 => -2, // readlinkat: aquí no hay symlinks que leer (ENOENT)
-        53 => 0, // fchmodat: los permisos son decorativos (ld hace +x)
         166 => 0o22, // umask: el valor de toda la vida
+
+        // --- La ventanilla POSIX completa (cap. 38) ----------------------
+        25 => sys_fcntl(a0, a1, a2),
+        29 => sys_ioctl(a0, a1, a2),
+        36 => sys_two_path(tag::SYMLINK, a2, a0), // symlinkat(destino, dirfd, enlace)
+        37 => sys_two_path(tag::LINK, a1, frame.x[3]), // linkat
+        38 | 276 => sys_two_path(tag::RENAME, a1, frame.x[3]), // renameat(2)
+        78 => sys_readlink(a1, a2, frame.x[3]), // readlinkat, ya de verdad
+        46 => fd_ctl(a0, 2, a1),                // ftruncate
+        67 => sys_pio(a0, a1, a2 as usize, frame.x[3], false), // pread64
+        68 => sys_pio(a0, a1, a2 as usize, frame.x[3], true),  // pwrite64
+        101 => sys_nanosleep(a0),               // nanosleep(req, rem)
+        115 => sys_nanosleep(a2),               // clock_nanosleep (relativo)
+        160 => sys_uname(a0),
+        43 => sys_statfs(a1),                   // statfs(ruta, buf)
+        44 => sys_statfs(a1),                   // fstatfs(fd, buf)
+        81 | 82 | 83 => 0, // sync/fsync/fdatasync: la escritura ya es síncrona
+        88 => 0,  // utimensat: el tiempo es una opinión (touch funciona)
+        52 | 53 | 54 | 55 => 0, // fchmod/fchmodat/fchownat/fchown: decorativos
+        154 | 158 => 0,         // setpgid / getgroups
+        155 => task::current_id() as i64, // getpgid
+        233 => 0, // madvise: gracias por el consejo
         165 => {
             // getrusage: nadie ha gastado nada (144 bytes de ceros).
             if a1 != 0 {
@@ -162,8 +215,6 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
             }
             0
         }
-        SYS_IOCTL => 0, // "sí, soy una terminal" — suficiente para stdio
-        SYS_FCNTL => 0, // F_SETFD y compañía: asentimos
         129 | 130 => crate::signal::sys_kill(a0, a1), // kill / tkill
         131 => crate::signal::sys_kill(a1, a2),       // tgkill(tgid, tid, sig)
         134 => crate::signal::sys_sigaction(a0, a1, a2), // rt_sigaction
@@ -461,6 +512,170 @@ fn sys_close(fd: u64) -> i64 {
     vfs_rpc(msg).data[0] as i64
 }
 
+// --- La ventanilla POSIX completa (cap. 38) ------------------------------
+
+/// Control de fd en el VFS: F_GETFL (op 0), F_SETFL (1), ftruncate (2),
+/// y "¿qué clase de fd eres?" (3). Una sola ventanilla para todo.
+fn fd_ctl(fd: u64, op: u64, arg: u64) -> i64 {
+    let mut msg = Message::new(tag::FD_CTL);
+    msg.data[0] = fd;
+    msg.data[1] = op;
+    msg.data[2] = arg;
+    vfs_rpc(msg).data[0] as i64
+}
+
+/// fcntl de verdad. La lección del cap. 38: BFD pregunta F_GETFL antes de
+/// escribir un archive, y si le mientes con un 0 (O_RDONLY), `ar` muere
+/// con "invalid operation" sin tocar el disco.
+fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
+    match cmd {
+        0 | 1030 => sys_dup3(fd, u64::MAX), // F_DUPFD(_CLOEXEC): el más bajo libre
+        1 | 2 => 0,                         // F_GETFD/F_SETFD: CLOEXEC decorativo
+        3 => fd_ctl(fd, 0, 0),              // F_GETFL: la verdad del VFS
+        4 => fd_ctl(fd, 1, arg),            // F_SETFL
+        _ => -22,                           // EINVAL: lo demás, cuando alguien lo pida
+    }
+}
+
+/// ioctl honesto: solo la consola es una terminal. A los archivos se les
+/// contesta -ENOTTY — y con eso isatty() por fin dice la verdad, musl
+/// elige bien sus buffers, y `ls | wc` deja de creerse en una pantalla.
+fn sys_ioctl(fd: u64, cmd: u64, argp: u64) -> i64 {
+    match fd_ctl(fd, 3, 0) {
+        0 => {}                 // consola: seguimos
+        k if k < 0 => return k, // fd inválido
+        _ => return -25,        // ENOTTY: archivos, directorios, tuberías
+    }
+    const TIOCGWINSZ: u64 = 0x5413;
+    if cmd == TIOCGWINSZ && argp != 0 {
+        // struct winsize {row, col, xpixel, ypixel}: la 80×24 de toda la vida.
+        let ws: [u8; 8] = [24, 0, 80, 0, 0, 0, 0, 0];
+        copy_to_user(argp, &ws);
+    }
+    0
+}
+
+/// Las syscalls de dos rutas (rename, link, symlink) no caben en un
+/// mensaje de 64 bytes: la primera ruta viaja en un PATH_ARG previo y el
+/// VFS la guarda por dueño; el verbo llega después con la segunda.
+fn sys_two_path(op: u32, first_va: u64, second_va: u64) -> i64 {
+    let (fb, fl) = match read_cstr(first_va) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let (sb, sl) = match read_cstr(second_va) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut stash = Message::new(tag::PATH_ARG);
+    stash.put_bytes(&fb[..fl]);
+    let r = vfs_rpc(stash);
+    if (r.data[0] as i64) < 0 {
+        return r.data[0] as i64;
+    }
+    let mut verb = Message::new(op);
+    verb.put_bytes(&sb[..sl]);
+    vfs_rpc(verb).data[0] as i64
+}
+
+/// readlinkat: la respuesta del VFS trae el destino inline (≤32 bytes,
+/// el mismo límite que las rutas de toda la casa). POSIX dice que NO se
+/// añade NUL y se devuelve la longitud copiada.
+fn sys_readlink(path_va: u64, buf: u64, size: u64) -> i64 {
+    let (pb, pl) = match read_cstr(path_va) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut msg = Message::new(tag::READLINK);
+    msg.put_bytes(&pb[..pl]);
+    let r = vfs_rpc(msg);
+    let n = r.data[0] as i64;
+    if n < 0 {
+        return n;
+    }
+    let mut target = [0u8; 32];
+    let tn = r.get_bytes(&mut target);
+    let cnt = tn.min(size as usize);
+    copy_to_user(buf, &target[..cnt]);
+    cnt as i64
+}
+
+/// pread/pwrite: malabares con el cursor. Guardar, mover, operar,
+/// devolver. Tres RPCs de más, cero estructuras nuevas — y es correcto
+/// porque cada proceso POSIX es monohilo en esta casa.
+fn sys_pio(fd: u64, buf: u64, count: usize, off: u64, write: bool) -> i64 {
+    let cur = sys_lseek(fd, 0, 1); // SEEK_CUR: ¿dónde estaba?
+    if cur < 0 {
+        return cur;
+    }
+    let r = sys_lseek(fd, off, 0);
+    if r < 0 {
+        return r;
+    }
+    let n = if write {
+        sys_write(fd, buf, count)
+    } else {
+        sys_read(fd, buf, count)
+    };
+    sys_lseek(fd, cur as u64, 0);
+    n
+}
+
+/// nanosleep de verdad: el timer del kernel (cap. 27) ya sabe despertar
+/// agentes; solo había que prestárselo a los procesos POSIX. Una señal
+/// interrumpe la siesta con EINTR, como manda el estándar.
+fn sys_nanosleep(req_va: u64) -> i64 {
+    let mut ts = [0u8; 16];
+    if !copy_from_user(req_va, &mut ts) {
+        return EFAULT;
+    }
+    let sec = u64::from_le_bytes(ts[0..8].try_into().unwrap());
+    let nsec = u64::from_le_bytes(ts[8..16].try_into().unwrap());
+    let ms = sec.saturating_mul(1000).saturating_add(nsec / 1_000_000).max(1);
+    task::sys_timer_set(ms);
+    loop {
+        let r = ipc::krecv(kos_abi::ANY);
+        if r.tag == kos_abi::TAG_INTR {
+            task::sys_timer_set(0); // desarmar: la señal ganó
+            return EINTR;
+        }
+        if r.tag == kos_abi::TAG_NOTIFY && r.data[0] & kos_abi::NOTIF_TIMER != 0 {
+            return 0;
+        }
+        // Cualquier otro mensaje no es para un proceso POSIX: se ignora.
+    }
+}
+
+/// uname: coreutils pregunta, el kernel se presenta.
+fn sys_uname(buf: u64) -> i64 {
+    if buf == 0 {
+        return EFAULT;
+    }
+    // struct utsname: 6 campos de 65 bytes (sysname, nodename, release,
+    // version, machine, domainname). musl los quiere con NUL.
+    let fields: [&[u8]; 6] = [b"Linux", b"kos", b"6.0.0-kos", b"#38", b"aarch64", b""];
+    for (i, f) in fields.iter().enumerate() {
+        let mut field = [0u8; 65];
+        field[..f.len()].copy_from_slice(f);
+        copy_to_user(buf + (i * 65) as u64, &field);
+    }
+    0
+}
+
+/// statfs/fstatfs: 120 bytes de modestia — tamaño de bloque real, el
+/// resto ceros honestos. Suficiente para `df` y los curiosos de BFD.
+fn sys_statfs(buf: u64) -> i64 {
+    if buf == 0 {
+        return EFAULT;
+    }
+    let mut st = [0u8; 120];
+    st[0..8].copy_from_slice(&0xEF53u64.to_le_bytes()); // f_type: EXT2_SUPER_MAGIC
+    st[8..16].copy_from_slice(&4096u64.to_le_bytes()); // f_bsize
+    st[88..96].copy_from_slice(&32u64.to_le_bytes()); // f_namelen
+    copy_to_user(buf, &st);
+    0
+}
+
 /// Intenta un read grande vía grant. None = camino pequeño.
 fn try_read_big(fd: u64, buf: u64, len: usize) -> Option<i64> {
     let cur = task::current_id();
@@ -592,7 +807,25 @@ fn sys_fstat(fd: u64, statbuf: u64) -> i64 {
     0
 }
 
-fn sys_newfstatat(path_va: u64, statbuf: u64, _flags: u64) -> i64 {
+fn sys_newfstatat(path_va: u64, statbuf: u64, flags: u64) -> i64 {
+    // lstat (cap. 38): con AT_SYMLINK_NOFOLLOW el stat va POR RUTA y el
+    // VFS no sigue el symlink final — el open de abajo lo seguiría.
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        let (pb, pl) = match read_cstr(path_va) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut msg = Message::new(tag::STAT);
+        msg.put_bytes(&pb[..pl]); // bytes presentes = stat por ruta
+        msg.data[0] = 1; // 1 = nofollow
+        let r = vfs_rpc(msg);
+        if r.data[1] == u64::MAX {
+            return r.data[0] as i64;
+        }
+        write_stat(statbuf, r.data[0], r.data[1]);
+        return 0;
+    }
     let fd = sys_openat(path_va, 0);
     if fd < 0 {
         return fd;

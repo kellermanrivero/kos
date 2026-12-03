@@ -139,8 +139,16 @@ pub extern "C" fn umain(initrd_va: u64, initrd_len: u64) -> ! {
                 }
             }
             // El initramfs es de solo lectura: la escritura vive en /disk.
+            tag::FREADLINK => {
+                reply.tag = tag::FREADLINK_R;
+                reply.data[0] = (-22i64) as u64; // EINVAL: aquí no hay symlinks
+            }
+            tag::PATH_ARG => {
+                reply.tag = tag::PATH_ARG_R; // se acepta... para rechazar el verbo
+            }
             tag::FWRITE | tag::FWRITE_BIG | tag::FTRUNC | tag::FCREATE
-            | tag::FUNLINK | tag::FMKDIR => {
+            | tag::FUNLINK | tag::FMKDIR
+            | tag::FRENAME | tag::FSYMLINK | tag::FLINK => {
                 reply.tag = msg.tag + 1; // cada *_R es su petición + 1
                 reply.data[0] = (-30i64) as u64; // -EROFS
             }

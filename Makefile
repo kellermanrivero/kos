@@ -63,11 +63,14 @@ redisk:
 	$(MAKE) disk
 
 # La carpeta compartida con el host (cap. 36): se monta en /host.
-HOSTSHARE := target/hostshare
+# El share 9p vive en APFS, no en el repo (cap. 38): el volumen exFAT
+# no sabe de symlinks, y la ventanilla POSIX completa los necesita.
+HOSTSHARE := $(HOME)/.kos/hostshare
 
 $(HOSTSHARE):
 	mkdir -p $(HOSTSHARE)
 	printf 'Hola desde tu Mac: este archivo NO vive en ninguna imagen de disco.\n' > $(HOSTSHARE)/desde-el-mac.txt
+	@if [ -d target/hostshare ]; then cp -R target/hostshare/ $(HOSTSHARE)/; fi
 
 run: build initramfs disk $(HOSTSHARE)
 	scripts/run-qemu.sh $(IMAGE) -initrd $(INITRAMFS) \

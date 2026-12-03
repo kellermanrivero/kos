@@ -347,6 +347,15 @@ impl Fs {
     /// Así e2fsck no tiene nada que reprochar.
     fn truncate(&self, ino: u64) -> bool {
         let Some(mut inode) = self.inode(ino) else { return false };
+        // CICATRIZ (cap. 38): en un symlink rápido i_block no guarda
+        // punteros sino EL DESTINO en ASCII. Liberar "/host/px2.txt" como
+        // si fueran números de bloque corrompe el bitmap — y el primer
+        // unlink de un symlink tumbó al agente entero.
+        if u16le(&inode, 0) & 0xF000 == 0xA000 {
+            inode[4..8].fill(0);
+            inode[40..100].fill(0);
+            return self.inode_write(ino, &inode);
+        }
         for i in 0..12 {
             let o = 40 + i * 4;
             let b = u32le(&inode, o) as u64;
@@ -735,6 +744,225 @@ impl Fs {
         None
     }
 
+    // ---- la ventanilla POSIX completa (cap. 38) --------------------------
+
+    /// lookup con clase (0 archivo, 1 dir, 2 symlink) y seguimiento de
+    /// symlinks RÁPIDOS (destino guardado dentro del inodo, i_size<60 —
+    /// aquí ≤32, el límite de ruta de toda la casa). Ocho saltos y ELOOP.
+    fn lookup_k(&self, path: &[u8], nofollow: bool) -> Result<(u64, u64, u64), i64> {
+        let mut pbuf = [0u8; 32];
+        let mut plen = path.len().min(32);
+        pbuf[..plen].copy_from_slice(&path[..plen]);
+        for _ in 0..9 {
+            let s = core::str::from_utf8(&pbuf[..plen]).map_err(|_| -22i64)?;
+            let Some((ino, size, _)) = self.lookup(s) else { return Err(ENOENT) };
+            let Some(inode) = self.inode(ino) else { return Err(EIO) };
+            let kind = match u16le(&inode, 0) & 0xF000 {
+                0x4000 => 1u64,
+                0xA000 => 2,
+                _ => 0,
+            };
+            if kind != 2 || nofollow {
+                return Ok((ino, size, kind));
+            }
+            let tlen = (size as usize).min(32);
+            let mut tgt = [0u8; 32];
+            tgt[..tlen].copy_from_slice(&inode[40..40 + tlen]);
+            let (np, nl) = join_path(&pbuf[..plen], &tgt[..tlen]).ok_or(-36i64)?;
+            pbuf = np;
+            plen = nl;
+        }
+        Err(-40) // ELOOP
+    }
+
+    /// Crea un symlink rápido: el destino vive DENTRO del inodo, en el
+    /// espacio de los punteros de bloque. Cero bloques de datos: el
+    /// symlink pequeño es la estructura de datos más barata de ext2.
+    fn symlink(&self, path: &str, target: &[u8]) -> i64 {
+        let (dir, name) = match path.rfind('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => ("", path),
+        };
+        if name.is_empty() || name.len() > 30 || target.is_empty() {
+            return -22;
+        }
+        if self.lookup(path).is_some() {
+            return -17; // EEXIST
+        }
+        let Some((dino, _, true)) = self.lookup(dir) else { return ENOENT };
+        let Some(dinode) = self.inode(dino) else { return EIO };
+        let Some(ino) = self.alloc_inode() else { return ENOSPC };
+        let mut node = [0u8; 128];
+        node[0..2].copy_from_slice(&0o120777u16.to_le_bytes());
+        node[4..8].copy_from_slice(&(target.len() as u32).to_le_bytes());
+        node[26..28].copy_from_slice(&1u16.to_le_bytes());
+        node[40..40 + target.len()].copy_from_slice(target);
+        if !self.inode_write(ino, &node) {
+            return EIO;
+        }
+        if !self.insert_dirent(&dinode, name, ino, 7) {
+            let _ = self.free_inode(ino);
+            return ENOSPC;
+        }
+        0
+    }
+
+    /// Lee el destino de un symlink rápido.
+    fn readlink(&self, path: &[u8], out: &mut [u8; 32]) -> i64 {
+        let (ino, size, kind) = match self.lookup_k(path, true) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if kind != 2 {
+            return -22; // EINVAL: eso no es un symlink
+        }
+        let Some(inode) = self.inode(ino) else { return EIO };
+        let n = (size as usize).min(32);
+        out[..n].copy_from_slice(&inode[40..40 + n]);
+        n as i64
+    }
+
+    /// Enlace duro: una entrada más apuntando al MISMO inodo. La esencia
+    /// de ext2 en una operación: el nombre y el archivo son cosas sueltas.
+    fn hardlink(&self, oldp: &[u8], newp: &str) -> i64 {
+        let (ino, _, kind) = match self.lookup_k(oldp, false) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if kind == 1 {
+            return -1; // EPERM: a los directorios no se les duplica el nombre
+        }
+        let (ndir, nname) = match newp.rfind('/') {
+            Some(i) => (&newp[..i], &newp[i + 1..]),
+            None => ("", newp),
+        };
+        if nname.is_empty() || nname.len() > 30 {
+            return -22;
+        }
+        if self.lookup(newp).is_some() {
+            return -17;
+        }
+        let Some((ndino, _, true)) = self.lookup(ndir) else { return ENOENT };
+        let Some(ndinode) = self.inode(ndino) else { return EIO };
+        if !self.insert_dirent(&ndinode, nname, ino, 1) {
+            return ENOSPC;
+        }
+        let Some(mut node) = self.inode(ino) else { return EIO };
+        let links = u16le(&node, 26) + 1;
+        node[26..28].copy_from_slice(&links.to_le_bytes());
+        if !self.inode_write(ino, &node) {
+            return EIO;
+        }
+        0
+    }
+
+    /// Quita la entrada `name` del directorio SIN tocar el inodo: la
+    /// mitad quirúrgica del unlink, reutilizada por rename.
+    fn detach_dirent(&self, dinode: &[u8; 128], name: &str) -> Option<(u64, u8)> {
+        let dsize = u32le(dinode, 4) as u64;
+        let mut bn = 0u64;
+        while bn * BS < dsize {
+            let b = self.file_block(dinode, bn)?;
+            let mut got: Option<(u64, u8)> = None;
+            {
+                let line = cache(b)?;
+                let mut off = 0usize;
+                let mut prev: Option<usize> = None;
+                while off + 8 <= BS as usize {
+                    let e_ino = u32le(line, off);
+                    let rec = u16le(line, off + 4) as usize;
+                    if rec < 8 {
+                        break;
+                    }
+                    let nl = line[off + 6] as usize;
+                    if e_ino != 0 && &line[off + 8..off + 8 + nl] == name.as_bytes() {
+                        got = Some((e_ino as u64, line[off + 7]));
+                        match prev {
+                            Some(p) => {
+                                let prec = u16le(line, p + 4) as usize + rec;
+                                line[p + 4..p + 6]
+                                    .copy_from_slice(&(prec as u16).to_le_bytes());
+                            }
+                            None => line[off..off + 4].fill(0),
+                        }
+                        break;
+                    }
+                    if e_ino != 0 {
+                        prev = Some(off);
+                    }
+                    off += rec;
+                }
+            }
+            if got.is_some() {
+                if !cache_flush(b) {
+                    return None;
+                }
+                return got;
+            }
+            bn += 1;
+        }
+        None
+    }
+
+    /// rename: soltar el nombre viejo, colgar el nuevo. El inodo ni se
+    /// entera — salvo si es un directorio que cambia de padre: entonces
+    /// su ".." y los contadores de links de ambos padres se mudan con él.
+    fn rename(&self, oldp: &str, newp: &str) -> i64 {
+        let (odir, oname) = match oldp.rfind('/') {
+            Some(i) => (&oldp[..i], &oldp[i + 1..]),
+            None => ("", oldp),
+        };
+        let (ndir, nname) = match newp.rfind('/') {
+            Some(i) => (&newp[..i], &newp[i + 1..]),
+            None => ("", newp),
+        };
+        if nname.is_empty() || nname.len() > 30 {
+            return -22;
+        }
+        let Some((odino, _, true)) = self.lookup(odir) else { return ENOENT };
+        let Some((ndino, _, true)) = self.lookup(ndir) else { return ENOENT };
+        // Si el destino ya existe: POSIX manda reemplazarlo (archivos).
+        if let Some((_, _, exists_dir)) = self.lookup(newp) {
+            if exists_dir {
+                return -17; // EEXIST: pisar directorios es otro oficio
+            }
+            let r = self.unlink(newp);
+            if r < 0 {
+                return r;
+            }
+        }
+        let Some(odinode) = self.inode(odino) else { return EIO };
+        let Some((ino, ftype)) = self.detach_dirent(&odinode, oname) else {
+            return ENOENT;
+        };
+        let Some(ndinode) = self.inode(ndino) else { return EIO };
+        if !self.insert_dirent(&ndinode, nname, ino, ftype) {
+            // Sin hueco en el destino: devolver el nombre viejo a su sitio.
+            let _ = self.insert_dirent(&odinode, oname, ino, ftype);
+            return ENOSPC;
+        }
+        if ftype == 2 && odino != ndino {
+            // El ".." del hijo apunta al padre nuevo; los links se mudan.
+            if let (Some(cnode), true) = (self.inode(ino), true) {
+                if let Some(b) = self.file_block(&cnode, 0) {
+                    if let Some(line) = cache(b) {
+                        // la 2ª entrada del primer bloque es "..": ino en +12
+                        line[12..16].copy_from_slice(&(ndino as u32).to_le_bytes());
+                    }
+                    let _ = cache_flush(b);
+                }
+            }
+            for (dino, delta) in [(odino, -1i32), (ndino, 1)] {
+                if let Some(mut pn) = self.inode(dino) {
+                    let l = (u16le(&pn, 26) as i32 + delta) as u16;
+                    pn[26..28].copy_from_slice(&l.to_le_bytes());
+                    let _ = self.inode_write(dino, &pn);
+                }
+            }
+        }
+        0
+    }
+
     /// Resuelve una ruta relativa a la raíz.
     fn lookup(&self, path: &str) -> Option<(u64, u64, bool)> {
         let mut ino = ROOT_INO;
@@ -768,6 +996,27 @@ fn disk_read_at(fs: &Fs, inode: &[u8; 128], off: u64, out: &mut [u8]) -> bool {
     fs.read(inode, off, out) == out.len()
 }
 
+/// Resuelve el destino de un symlink contra la ruta del enlace (cap. 38):
+/// absoluto → desde la raíz del FS; relativo → junto al enlace. Sin `..`.
+fn join_path(linkpath: &[u8], target: &[u8]) -> Option<([u8; 32], usize)> {
+    let mut out = [0u8; 32];
+    if target.first() == Some(&b'/') {
+        let t = &target[1..];
+        if t.len() > 32 {
+            return None;
+        }
+        out[..t.len()].copy_from_slice(t);
+        return Some((out, t.len()));
+    }
+    let dir_end = linkpath.iter().rposition(|&b| b == b'/').map(|i| i + 1).unwrap_or(0);
+    if dir_end + target.len() > 32 {
+        return None;
+    }
+    out[..dir_end].copy_from_slice(&linkpath[..dir_end]);
+    out[dir_end..dir_end + target.len()].copy_from_slice(target);
+    Some((out, dir_end + target.len()))
+}
+
 #[no_mangle]
 pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
     if blk_slot != 0 {
@@ -784,6 +1033,10 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
     user::debug_print("[ext2] montado (rw, cache de 32 bloques)\n");
 
     let mut msg = Message::new(0);
+    // El stash de PATH_ARG (cap. 38): la primera ruta de rename/link/
+    // symlink. El VFS es síncrono: con un hueco basta.
+    let mut stash_buf = [0u8; 32];
+    let mut stash_len = 0usize;
     loop {
         let from = user::receive(ANY, &mut msg);
         if from < 0 {
@@ -798,13 +1051,14 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
                 let mut buf = [0u8; 32];
                 let len = msg.get_bytes(&mut buf);
                 reply.tag = tag::LOOKUP_R;
-                match core::str::from_utf8(&buf[..len]).ok().and_then(|p| fs.lookup(p)) {
-                    Some((ino, size, is_dir)) => {
+                // data[0]=1 pide NO seguir el symlink final (cap. 38).
+                match fs.lookup_k(&buf[..len], msg.data[0] & 1 != 0) {
+                    Ok((ino, size, kind)) => {
                         reply.data[0] = ino;
                         reply.data[1] = size;
-                        reply.data[2] = is_dir as u64;
+                        reply.data[2] = kind;
                     }
-                    None => reply.data[0] = ENOENT as u64,
+                    Err(e) => reply.data[0] = e as u64,
                 }
             }
             tag::FREAD => {
@@ -836,7 +1090,22 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
             }
             tag::FTRUNC => {
                 reply.tag = tag::FTRUNC_R;
-                reply.data[0] = if fs.truncate(msg.data[0]) { 0 } else { EIO as u64 };
+                let len = msg.data[1];
+                reply.data[0] = (if len == 0 {
+                    if fs.truncate(msg.data[0]) { 0 } else { EIO }
+                } else {
+                    // ftruncate a len>0 (cap. 38): se ajusta i_size y punto.
+                    // Agrandar deja un agujero (se lee como ceros); achicar
+                    // no libera los bloques sobrantes — confesado, es la
+                    // mitad del oficio que ar/tcc de verdad usan.
+                    match fs.inode(msg.data[0]) {
+                        Some(mut node) => {
+                            node[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+                            if fs.inode_write(msg.data[0], &node) { 0 } else { EIO }
+                        }
+                        None => EIO,
+                    }
+                }) as u64;
             }
             tag::FCREATE => {
                 let mut buf = [0u8; 32];
@@ -888,6 +1157,55 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
                     }
                     None => reply.put_bytes(&[]),
                 }
+            }
+            // ---- la ventanilla POSIX completa (cap. 38) ------------------
+            tag::PATH_ARG => {
+                reply.tag = tag::PATH_ARG_R;
+                stash_len = msg.get_bytes(&mut stash_buf);
+                reply.data[0] = 0;
+            }
+            tag::FRENAME | tag::FLINK => {
+                let is_rename = msg.tag == tag::FRENAME;
+                reply.tag = msg.tag + 1;
+                let mut newp = [0u8; 32];
+                let nlen = msg.get_bytes(&mut newp);
+                let old = stash_buf;
+                let olen = stash_len;
+                reply.data[0] = (match (
+                    core::str::from_utf8(&old[..olen]),
+                    core::str::from_utf8(&newp[..nlen]),
+                ) {
+                    (Ok(o), Ok(n)) => {
+                        if is_rename {
+                            fs.rename(o, n)
+                        } else {
+                            fs.hardlink(&old[..olen], n)
+                        }
+                    }
+                    _ => -22,
+                }) as u64;
+            }
+            tag::FSYMLINK => {
+                reply.tag = tag::FSYMLINK_R;
+                let mut target = [0u8; 32];
+                let tlen = msg.get_bytes(&mut target);
+                let link = stash_buf;
+                let llen = stash_len;
+                reply.data[0] = (match core::str::from_utf8(&link[..llen]) {
+                    Ok(p) => fs.symlink(p, &target[..tlen]),
+                    Err(_) => -22,
+                }) as u64;
+            }
+            tag::FREADLINK => {
+                reply.tag = tag::FREADLINK_R;
+                let mut buf = [0u8; 32];
+                let len = msg.get_bytes(&mut buf);
+                let mut out = [0u8; 32];
+                let n = fs.readlink(&buf[..len], &mut out);
+                if n >= 0 {
+                    reply.put_bytes(&out[..n as usize]);
+                }
+                reply.data[0] = n as u64;
             }
             _ => continue,
         }

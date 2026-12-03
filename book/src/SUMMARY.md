@@ -40,5 +40,6 @@
 - [virtio-gpu: la pantalla también es un agente](cap35-virtio-gpu.md)
 - [9P: el protocolo que llegó treinta años antes](cap36-9p.md)
 - [binutils entero: el examen sorpresa](cap37-binutils.md)
+- [La ventanilla POSIX completa: el caso ar](cap38-la-ventanilla-posix.md)
 
 [Epílogo](epilogo.md)

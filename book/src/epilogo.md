@@ -125,13 +125,19 @@ herramientas funcionan — incluido el ciclo completo as → ld → ejecutar
 un binario *nacido dentro de K OS* — al precio de un readv de verdad,
 seis stubs de una línea, y dos cicatrices que solo un examen ajeno
 podía encontrar: el exit nativo que mataba sin avisar al PEA (svc 93,
-intacto desde el cap. 7) y el tty durmiendo sin cinturón. `ar` se
-resiste y queda de ejercicio.
+intacto desde el cap. 7) y el tty durmiendo sin cinturón. ~~`ar` se
+resiste y queda de ejercicio~~ — se resistió un capítulo: el 38 lo
+cazó con el strace de la casa (el carril rápido del cap. 24 contestaba
+`fcntl` por el puente: dos despachadores, una verdad) y de paso pagó
+la ventanilla POSIX completa: symlinks en tres sistemas de archivos,
+rename, enlaces duros, pread, O_APPEND, un nanosleep que duerme de
+verdad — y **once de once**: `ar` crea la biblioteca, `ld -lhola` la
+enlaza, el binario corre.
 
 Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
 la curva de `syscalls` en silicio real (24), y la otra mitad del VM
 server — tablas de páginas y pagers en espacio de usuario, la tesis
-de MINIX con todas sus consecuencias. Treinta y ocho capítulos de
+de MINIX con todas sus consecuencias. Treinta y nueve capítulos de
 herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

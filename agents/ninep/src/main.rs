@@ -75,11 +75,17 @@ const T_SETATTR: u8 = 26;
 const T_READDIR: u8 = 40;
 const T_MKDIR: u8 = 72;
 const T_UNLINKAT: u8 = 76;
+// La ventanilla POSIX completa (cap. 38): 9P2000.L lo tenía todo listo.
+const T_SYMLINK: u8 = 16;
+const T_READLINK: u8 = 22;
+const T_LINK: u8 = 70;
+const T_RENAMEAT: u8 = 74;
 const R_LERROR: u8 = 7; // ecode[4]: un errno de Linux, tal cual
 
 const NOFID: u32 = 0xffff_ffff;
 const ROOT_FID: u32 = 0; // attacheado para siempre
 const OP_FID: u32 = 1; // el fid de usar y tirar de cada operación
+const OP_FID2: u32 = 2; // el segundo, para las operaciones de dos rutas
 
 static mut REG_BASE: u64 = MMIO;
 
@@ -308,8 +314,9 @@ impl Ninep {
         }
     }
 
-    /// getattr del fid: (tamaño, es_dir). El bit QTDIR vive en el qid.
-    fn getattr(&mut self, fid: u32) -> Result<(u64, bool), i64> {
+    /// getattr del fid: (tamaño, clase). La clase vive en el qid.type:
+    /// QTDIR=0x80 → 1, QTSYMLINK=0x02 → 2, lo demás → 0 (archivo).
+    fn getattr(&mut self, fid: u32) -> Result<(u64, u64), i64> {
         t_begin(T_GETATTR);
         w32(fid);
         w64(0x3fff); // request_mask: lo básico entero
@@ -320,7 +327,29 @@ impl Ninep {
         //           rdev[8] size[8] ...
         let qid_type = r8(7 + 8);
         let size = r64(7 + 8 + 13 + 4 + 4 + 4 + 8 + 8);
-        Ok((size, qid_type & 0x80 != 0))
+        let kind = if qid_type & 0x80 != 0 {
+            1
+        } else if qid_type & 0x02 != 0 {
+            2
+        } else {
+            0
+        };
+        Ok((size, kind))
+    }
+
+    /// Lee el destino del symlink al que apunta `fid` (Treadlink).
+    fn readlink_of(&mut self, fid: u32) -> Result<([u8; 32], usize), i64> {
+        t_begin(T_READLINK);
+        w32(fid);
+        if self.rpc() == R_LERROR {
+            return Err(self.lerror());
+        }
+        let n = (r16(7) as usize).min(32);
+        let mut t = [0u8; 32];
+        for i in 0..n {
+            t[i] = r8(9 + i as u64);
+        }
+        Ok((t, n))
     }
 
     /// Abre `path` con `flags` estilo Linux en OP_FID. 0 o -errno.
@@ -393,6 +422,43 @@ impl Ninep {
             None => (b"", path),
         }
     }
+
+    /// Resuelve el destino de un symlink contra la ruta del enlace:
+    /// absoluto → desde la raíz del share; relativo → junto al enlace.
+    /// Sin `..` en destinos — confesado como ejercicio.
+    fn join(linkpath: &[u8], target: &[u8]) -> Option<([u8; 32], usize)> {
+        let mut out = [0u8; 32];
+        if target.first() == Some(&b'/') {
+            let t = &target[1..];
+            if t.len() > 32 {
+                return None;
+            }
+            out[..t.len()].copy_from_slice(t);
+            return Some((out, t.len()));
+        }
+        let (dir, _) = Ninep::split_parent(linkpath);
+        let need = if dir.is_empty() { target.len() } else { dir.len() + 1 + target.len() };
+        if need > 32 {
+            return None;
+        }
+        let mut n = 0;
+        if !dir.is_empty() {
+            out[..dir.len()].copy_from_slice(dir);
+            out[dir.len()] = b'/';
+            n = dir.len() + 1;
+        }
+        out[n..n + target.len()].copy_from_slice(target);
+        Some((out, need))
+    }
+
+    /// Olvida el slot de una ruta (tras rename o unlink, su id miente).
+    fn forget(&mut self, path: &[u8]) {
+        for i in 1..16 {
+            if self.plens[i] == path.len() && &self.paths[i][..path.len()] == path {
+                self.plens[i] = 0;
+            }
+        }
+    }
 }
 
 #[no_mangle]
@@ -401,6 +467,10 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
     user::debug_print("[9p] montado el directorio del host\n");
 
     let mut msg = Message::new(0);
+    // El stash de PATH_ARG (cap. 38): la primera ruta de una operación de
+    // dos. Solo nos habla el VFS y es síncrono: con uno basta.
+    let mut stash_buf = [0u8; 32];
+    let mut stash_len = 0usize;
     loop {
         let from = user::receive(ANY, &mut msg);
         if from < 0 {
@@ -415,23 +485,54 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
 
         match msg.tag {
             tag::LOOKUP => {
-                let mut buf = [0u8; 32];
-                let len = msg.get_bytes(&mut buf);
+                let mut path = [0u8; 32];
+                let mut plen = msg.get_bytes(&mut path);
+                let nofollow = msg.data[0] & 1 != 0;
                 reply.tag = tag::LOOKUP_R;
-                let path = &buf[..len];
-                let r = p9.walk(path, OP_FID);
-                if r < 0 {
-                    reply.data[0] = r as u64;
-                } else {
+                // Twalk NO sigue symlinks (ni falta que hace): si el nodo
+                // final resulta ser uno y nos pidieron seguirlo, se lee el
+                // destino y se vuelve a caminar. Ocho saltos y ENOLOOP.
+                let mut hops = 0;
+                loop {
+                    let r = p9.walk(&path[..plen], OP_FID);
+                    if r < 0 {
+                        reply.data[0] = r as u64;
+                        break;
+                    }
                     match p9.getattr(OP_FID) {
-                        Ok((size, is_dir)) => {
-                            reply.data[0] = p9.slot(path);
+                        Ok((_, 2)) if !nofollow => {
+                            if hops >= 8 {
+                                reply.data[0] = (-40i64) as u64; // ELOOP
+                                p9.clunk(OP_FID);
+                                break;
+                            }
+                            let t = p9.readlink_of(OP_FID);
+                            p9.clunk(OP_FID);
+                            match t {
+                                Ok((tgt, tlen)) => {
+                                    match Ninep::join(&path[..plen], &tgt[..tlen]) {
+                                        Some((np, nl)) => {
+                                            path = np;
+                                            plen = nl;
+                                            hops += 1;
+                                            continue;
+                                        }
+                                        None => reply.data[0] = (-36i64) as u64,
+                                    }
+                                }
+                                Err(e) => reply.data[0] = e as u64,
+                            }
+                            break;
+                        }
+                        Ok((size, kind)) => {
+                            reply.data[0] = p9.slot(&path[..plen]);
                             reply.data[1] = size;
-                            reply.data[2] = is_dir as u64;
+                            reply.data[2] = kind;
                         }
                         Err(e) => reply.data[0] = e as u64,
                     }
                     p9.clunk(OP_FID);
+                    break;
                 }
             }
             tag::FREAD => {
@@ -649,7 +750,7 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                             w32(0); // mode
                             w32(0); // uid
                             w32(0); // gid
-                            w64(0); // size = 0: el truncado
+                            w64(msg.data[1]); // size: 0 al abrir, o ftruncate
                             w64(0);
                             w64(0); // atime
                             w64(0);
@@ -713,6 +814,122 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                     r
                 }) as u64;
             }
+            // ---- la ventanilla POSIX completa (cap. 38) ------------------
+            tag::PATH_ARG => {
+                reply.tag = tag::PATH_ARG_R;
+                stash_len = msg.get_bytes(&mut stash_buf);
+                reply.data[0] = 0;
+            }
+
+            tag::FRENAME => {
+                reply.tag = tag::FRENAME_R;
+                let mut newp = [0u8; 32];
+                let nlen = msg.get_bytes(&mut newp);
+                let old = stash_buf;
+                let olen = stash_len;
+                let (odir, oname) = Ninep::split_parent(&old[..olen]);
+                let (ndir, nname) = Ninep::split_parent(&newp[..nlen]);
+                reply.data[0] = (|| -> i64 {
+                    let r = p9.walk(odir, OP_FID);
+                    if r < 0 {
+                        return r;
+                    }
+                    let r = p9.walk(ndir, OP_FID2);
+                    if r < 0 {
+                        p9.clunk(OP_FID);
+                        return r;
+                    }
+                    t_begin(T_RENAMEAT);
+                    w32(OP_FID);
+                    wstr(oname);
+                    w32(OP_FID2);
+                    wstr(nname);
+                    let r = if p9.rpc() == R_LERROR { p9.lerror() } else { 0 };
+                    p9.clunk(OP_FID);
+                    p9.clunk(OP_FID2);
+                    if r == 0 {
+                        // los ids viejos ya mienten: a olvidarlos
+                        let (ob, ol) = (old, olen);
+                        p9.forget(&ob[..ol]);
+                        p9.forget(&newp[..nlen]);
+                    }
+                    r
+                })() as u64;
+            }
+
+            tag::FSYMLINK => {
+                reply.tag = tag::FSYMLINK_R;
+                // stash = ruta del enlace; bytes = destino, tal cual.
+                let mut target = [0u8; 32];
+                let tlen = msg.get_bytes(&mut target);
+                let link = stash_buf;
+                let llen = stash_len;
+                let (dir, name) = Ninep::split_parent(&link[..llen]);
+                reply.data[0] = (|| -> i64 {
+                    let r = p9.walk(dir, OP_FID);
+                    if r < 0 {
+                        return r;
+                    }
+                    t_begin(T_SYMLINK);
+                    w32(OP_FID);
+                    wstr(name);
+                    wstr(&target[..tlen]);
+                    w32(0); // gid
+                    let r = if p9.rpc() == R_LERROR { p9.lerror() } else { 0 };
+                    p9.clunk(OP_FID);
+                    r
+                })() as u64;
+            }
+
+            tag::FREADLINK => {
+                reply.tag = tag::FREADLINK_R;
+                let mut path = [0u8; 32];
+                let len = msg.get_bytes(&mut path);
+                // Twalk no sigue symlinks: el fid queda EN el enlace. Justo
+                // lo que readlink necesita.
+                let r = p9.walk(&path[..len], OP_FID);
+                if r < 0 {
+                    reply.data[0] = r as u64;
+                } else {
+                    match p9.readlink_of(OP_FID) {
+                        Ok((t, n)) => {
+                            reply.put_bytes(&t[..n]);
+                            reply.data[0] = n as u64;
+                        }
+                        Err(e) => reply.data[0] = e as u64,
+                    }
+                    p9.clunk(OP_FID);
+                }
+            }
+
+            tag::FLINK => {
+                reply.tag = tag::FLINK_R;
+                let mut newp = [0u8; 32];
+                let nlen = msg.get_bytes(&mut newp);
+                let old = stash_buf;
+                let olen = stash_len;
+                let (ndir, nname) = Ninep::split_parent(&newp[..nlen]);
+                reply.data[0] = (|| -> i64 {
+                    let r = p9.walk(&old[..olen], OP_FID2); // el archivo
+                    if r < 0 {
+                        return r;
+                    }
+                    let r = p9.walk(ndir, OP_FID); // el directorio destino
+                    if r < 0 {
+                        p9.clunk(OP_FID2);
+                        return r;
+                    }
+                    t_begin(T_LINK);
+                    w32(OP_FID);
+                    w32(OP_FID2);
+                    wstr(nname);
+                    let r = if p9.rpc() == R_LERROR { p9.lerror() } else { 0 };
+                    p9.clunk(OP_FID);
+                    p9.clunk(OP_FID2);
+                    r
+                })() as u64;
+            }
+
             _ => continue,
         }
         user::send(from, &reply);

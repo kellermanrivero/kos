@@ -431,6 +431,45 @@ pub mod tag {
     /// Crear un directorio (cap. 26): bytes=ruta. → data[0]=0 o -errno.
     pub const FMKDIR: u32 = 0x2e;
     pub const FMKDIR_R: u32 = 0x2f;
+
+    // --- La ventanilla POSIX completa (cap. 38) --------------------------
+    // Dos rutas no caben en 64 bytes: la primera viaja ANTES en un
+    // PATH_ARG y el servidor la guarda por remitente (puente→VFS) o por
+    // operación en vuelo (VFS→FS); el verbo llega después con la segunda.
+    /// Primera ruta de una operación de dos: bytes=ruta. → data[0]=0.
+    pub const PATH_ARG: u32 = 0xcc;
+    pub const PATH_ARG_R: u32 = 0xcd;
+    /// Renombrar: bytes=ruta nueva (la vieja via PATH_ARG). → 0 o -errno.
+    pub const FRENAME: u32 = 0xba;
+    pub const FRENAME_R: u32 = 0xbb;
+    /// Crear symlink: bytes=destino (la ruta del enlace via PATH_ARG).
+    pub const FSYMLINK: u32 = 0xbc;
+    pub const FSYMLINK_R: u32 = 0xbd;
+    /// Leer symlink: bytes=ruta. → data[0]=len o -errno, bytes=destino.
+    pub const FREADLINK: u32 = 0xbe;
+    pub const FREADLINK_R: u32 = 0xbf;
+    /// Enlace duro: bytes=ruta nueva (la existente via PATH_ARG).
+    pub const FLINK: u32 = 0xc0;
+    pub const FLINK_R: u32 = 0xc1;
+    // LOOKUP aprende dos cosas sin cambiar de número: data[0]=1 pide NO
+    // seguir el symlink final (lstat/readlink/unlink), y la respuesta
+    // dice data[2]=2 cuando el nodo es un symlink.
+
+    // Puente → VFS (rutas absolutas o relativas al cwd del dueño; la
+    // primera ruta de cada par viaja en un PATH_ARG previo):
+    pub const RENAME: u32 = 0xc2;
+    pub const RENAME_R: u32 = 0xc3;
+    pub const SYMLINK: u32 = 0xc4;
+    pub const SYMLINK_R: u32 = 0xc5;
+    pub const READLINK: u32 = 0xc6;
+    pub const READLINK_R: u32 = 0xc7;
+    pub const LINK: u32 = 0xc8;
+    pub const LINK_R: u32 = 0xc9;
+    /// Control de fd: data[0]=fd, data[1]=op, data[2]=arg.
+    /// op 0=F_GETFL, 1=F_SETFL, 2=ftruncate(arg=len), 3=clase del fd
+    /// (→ 0 consola, 1 archivo, 2 directorio, 3 tubería).
+    pub const FD_CTL: u32 = 0xca;
+    pub const FD_CTL_R: u32 = 0xcb;
 }
 
 impl Message {

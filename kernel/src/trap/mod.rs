@@ -107,7 +107,14 @@ fn fast_path(frame: &mut TrapFrame) -> bool {
 fn fast_syscall(frame: &mut TrapFrame) -> bool {
     let r: i64 = match frame.x[8] {
         172 | 178 | 96 => crate::task::current_id() as i64, // getpid/gettid/set_tid
-        25 | 29 | 135 | 215 | 226 => 0, // stubs que asienten (fcntl/ioctl/...)
+        // CICATRIZ (cap. 38): aquí vivieron fcntl (25) e ioctl (29) desde el
+        // cap. 24, cuando eran stubs que asentían. Al volverse syscalls de
+        // verdad en el puente, este carril siguió contestando 0 por ellas:
+        // BFD preguntó F_GETFL, el carril dijo "O_RDONLY", y `ar` murió con
+        // "invalid operation" sin que el puente viera UNA SOLA llamada.
+        // Dos despachadores, una verdad: un stub solo puede ser rápido
+        // mientras TODOS los caminos digan la misma mentira.
+        135 | 215 | 226 => 0, // stubs que asienten (sigprocmask/munmap/mprotect)
         n if n == kos_abi::sys::MEM_INFO => crate::FRAMES.lock().free_count() as i64,
         _ => return false,
     };
