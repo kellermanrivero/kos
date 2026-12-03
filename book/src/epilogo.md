@@ -26,10 +26,11 @@ repositorio y este libro son la misma cosa; el `git log` es el índice.
 
 ## La lista honesta de lo que falta
 
-En orden aproximado de "cuánto aprenderías haciéndolo":
+En orden aproximado de "cuánto aprenderías haciéndolo". Las deudas que
+el libro ya pagó quedan tachadas, con su capítulo:
 
-1. **Copy-on-write en fork** — bits de permisos + el page fault del
-   cap. 3. El clásico entre los clásicos.
+1. ~~**Copy-on-write en fork**~~ — pagada en el **capítulo 12** (y de
+   regalo destapó el bug del TLS sin conmutar).
 2. **Pipes y herencia de descriptores** — el VFS ya tiene la tabla; falta
    que fork la copie y un nodo tubería. Con eso, `ls | cat` y las
    redirecciones.
@@ -56,8 +57,10 @@ que no caben en 128 bytes (3), el idle que se colaba en el round-robin y
 hundió el IPC a 100 mensajes/s (6), los segmentos ELF que comparten
 página (7), el `.bss` que cayó en una página ejecutable (8), el TLB que
 recuerda el programa anterior tras exec (9), el dispositivo virtio
-escondido en el último slot con su offset dentro de página (10), y los
-contadores que pisaron la carga útil del mensaje (11). Ningún manual los
+escondido en el último slot con su offset dentro de página (10), los
+contadores que pisaron la carga útil del mensaje (11), y el TPIDR_EL0
+sin conmutar que dejó a cada proceso escribiendo su errno en el TLS de
+otro — en silencio durante cinco capítulos (12). Ningún manual los
 cuenta; todos los sistemas reales los tienen.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

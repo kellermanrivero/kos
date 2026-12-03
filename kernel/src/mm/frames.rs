@@ -120,11 +120,15 @@ impl FrameAllocator {
         None
     }
 
-    pub fn free(&mut self, pa: u64) {
+    /// Devuelve false si el marco ya estaba libre (doble free).
+    pub fn free(&mut self, pa: u64) -> bool {
         if let Some(f) = self.frame_of(pa) {
-            debug_assert!(self.is_set(f), "doble free del marco {f}");
+            let was_set = self.is_set(f);
+            debug_assert!(was_set, "doble free del marco {f}");
             self.clear(f);
+            return was_set;
         }
+        true
     }
 
     pub fn free_count(&self) -> usize {

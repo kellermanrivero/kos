@@ -60,6 +60,10 @@ pub struct Agent {
     /// Estado FP/SIMD de EL0 (q0-q31 + fpsr/fpcr): el kernel es softfloat,
     /// así que solo se salva/restaura al cambiar de agente.
     pub fp: Box<FpState>,
+    /// TPIDR_EL0: el puntero TLS del agente. musl lo escribe desde EL0 y
+    /// el kernel DEBE conmutarlo con el agente — la cicatriz del cap. 12:
+    /// sin esto, el errno de un proceso aterriza en el TLS de otro.
+    pub tpidr: u64,
     /// VA (kernel) de la base de la pila de kernel, para liberarla un día.
     kstack_pa: u64,
 }
@@ -114,6 +118,7 @@ pub fn init_idle() {
         brk: 0,
         mmap_next: 0,
         fp: FpState::zeroed(),
+        tpidr: 0,
         kstack_pa: 0,
     }));
 }
@@ -177,18 +182,19 @@ pub fn spawn_at(
         brk: 0,
         mmap_next: 0x10_0000_0000,
         fp: FpState::zeroed(),
+        tpidr: 0,
         kstack_pa,
     }));
     slot
 }
 
-/// fork(): duplica al agente actual — dominio copiado página a página,
+/// fork(): duplica al agente actual — dominio compartido copy-on-write,
 /// TrapFrame idéntico salvo x0 = 0 (así el hijo "retorna 0" del clone).
 pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
     let (child_asp, brk, mmap_next) = {
         let table = agents();
-        let p = table[current_id()].as_ref().unwrap();
-        (p.aspace.as_ref().expect("fork sin dominio").duplicate(), p.brk, p.mmap_next)
+        let p = table[current_id()].as_mut().unwrap();
+        (p.aspace.as_mut().expect("fork sin dominio").duplicate(), p.brk, p.mmap_next)
     };
 
     let slot = agents()
@@ -234,6 +240,9 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
         brk,
         mmap_next,
         fp,
+        // El hijo hereda el TLS vivo del padre (el valor del registro, no
+        // el campo: el campo del padre está rancio mientras corre).
+        tpidr: crate::cpu::read_sysreg!(tpidr_el0),
         kstack_pa,
     }));
     slot
@@ -267,6 +276,8 @@ pub fn exec_current(
     frame.sp_el0 = sp;
     frame.elr = entry;
     frame.spsr = 0;
+    // El TLS del programa anterior no debe sobrevivir a la metamorfosis.
+    crate::cpu::write_sysreg!(tpidr_el0, 0);
 }
 
 /// Elige el siguiente Ready (round-robin) y salta a él.
@@ -315,6 +326,8 @@ pub fn schedule() {
             if prev.state == State::Running {
                 prev.state = State::Ready;
             }
+            // El TLS pertenece al EL0 del saliente: salvarlo con él.
+            prev.tpidr = crate::cpu::read_sysreg!(tpidr_el0);
             (&mut prev.ctx as *mut Context, &mut *prev.fp as *mut FpState)
         };
 
@@ -328,6 +341,7 @@ pub fn schedule() {
                 crate::cpu::write_sysreg!(ttbr0_el1, ttbr0);
                 cpu::isb();
             }
+            crate::cpu::write_sysreg!(tpidr_el0, next_agent.tpidr);
             (&next_agent.ctx as *const Context, &*next_agent.fp as *const FpState)
         };
 
@@ -354,6 +368,28 @@ pub fn on_tick() {
 pub fn maybe_resched() {
     if NEED_RESCHED.swap(false, Ordering::Relaxed) {
         schedule();
+    }
+}
+
+/// Intenta resolver un fault de escritura de EL0 como copy-on-write.
+/// Devuelve true si la página era COW y quedó lista para reintentar.
+pub fn try_cow(far: u64) -> bool {
+    let table = agents();
+    if let Some(a) = table[current_id()].as_mut() {
+        if let Some(asp) = a.aspace.as_mut() {
+            return asp.break_cow(far);
+        }
+    }
+    false
+}
+
+/// Diagnóstico: volcar el walk de `va` en el dominio del agente actual.
+pub fn dump_current_walk(va: u64) {
+    let table = agents();
+    if let Some(a) = table[current_id()].as_ref() {
+        if let Some(asp) = a.aspace.as_ref() {
+            asp.dump_walk(va);
+        }
     }
 }
 

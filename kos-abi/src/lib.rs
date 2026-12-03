@@ -59,6 +59,9 @@ pub mod sys {
     /// buffers que el dispositivo virtio lee por detrás del MMU).
     /// Solo agentes privilegiados.
     pub const ALLOC_DMA: u64 = 0x1021;
+    /// mem_info() → nº de marcos físicos libres. Instrumentación para la
+    /// demo de copy-on-write (cap. 12): medir cuánto cuesta un fork.
+    pub const MEM_INFO: u64 = 0x1030;
     /// putc de depuración (se irá cuando exista el agente tty).
     pub const DEBUG_PUTC: u64 = 1000;
     /// exit(code) — número de Linux, compartido con el puente POSIX.

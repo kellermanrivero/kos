@@ -92,6 +92,12 @@ fn el0_sync(frame: &mut TrapFrame) {
     let ec = (esr >> 26) & 0x3f;
     match ec {
         0x15 => syscall(frame),
+        // Data abort por ESCRITURA con fault de permiso: puede ser una
+        // página copy-on-write. Si lo era, break_cow la arregló y el eret
+        // reintenta la instrucción como si nada hubiera pasado.
+        0x24 if esr & (1 << 6) != 0
+            && (0x0d..=0x0f).contains(&(esr & 0x3f))
+            && crate::task::try_cow(read_sysreg!(far_el1)) => {}
         _ => {
             // Un fault de agente: diagnóstico y pena capital (al agente).
             let far = read_sysreg!(far_el1);
@@ -104,6 +110,7 @@ fn el0_sync(frame: &mut TrapFrame) {
                 far,
                 frame.elr
             );
+            crate::task::dump_current_walk(far);
             crate::task::exit_current();
         }
     }
@@ -140,6 +147,10 @@ fn syscall(frame: &mut TrapFrame) {
         }
         sys::ALLOC_DMA => {
             frame.x[0] = crate::ipc::sys_alloc_dma(frame.x[0], frame.x[1]) as u64;
+        }
+        // Instrumentación: marcos libres (la demo de COW mide forks con esto).
+        sys::MEM_INFO => {
+            frame.x[0] = crate::FRAMES.lock().free_count() as u64;
         }
         // putc de depuración (no toca x0: las demos reutilizan la letra).
         sys::DEBUG_PUTC => crate::uart::putc(frame.x[0] as u8),

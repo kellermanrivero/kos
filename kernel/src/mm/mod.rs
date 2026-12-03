@@ -3,6 +3,7 @@
 
 pub mod frames;
 pub mod list_alloc;
+pub mod shared;
 
 /// Donde empieza la mitad alta: el kernel ve toda la memoria física como
 /// VA = PA + KERNEL_BASE (mapa lineal montado por boot.s).

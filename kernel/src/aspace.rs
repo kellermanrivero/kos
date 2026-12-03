@@ -6,9 +6,15 @@
 //! marcos usados (tablas y páginas) quedan anotados para poder liberar el
 //! espacio entero cuando el agente muera.
 
+use crate::sync::SpinLock;
 use crate::FRAMES;
 use alloc::vec::Vec;
+use kernel::mm::shared::SharedFrames;
 use kernel::mm::{pa_to_va, PAGE_SIZE};
+
+/// Dueños de los marcos compartidos por fork (copy-on-write).
+/// Orden de locks pactado: SHARED primero, FRAMES después.
+static SHARED: SpinLock<SharedFrames> = SpinLock::new(SharedFrames::new());
 
 // Bits de una entrada de tabla de páginas (descriptor AArch64).
 const PTE_VALID: u64 = 1 << 0;
@@ -22,6 +28,11 @@ const PTE_AF: u64 = 1 << 10; // accessed: sin esto, fault al primer uso
 const PTE_NG: u64 = 1 << 11; // not-global: etiquetada con el ASID
 const PTE_PXN: u64 = 1 << 53; // el kernel jamás ejecuta páginas de agente
 const PTE_UXN: u64 = 1 << 54; // el agente no puede ejecutarla
+// Los bits 55-58 son "software": el hardware los ignora y son nuestros.
+const PTE_COW: u64 = 1 << 55; // página escribible disfrazada de RO por fork
+
+/// Máscara de la dirección física dentro de un descriptor.
+const PA_MASK: u64 = 0x0000_ffff_ffff_f000;
 
 /// Permisos de alto nivel para `map`.
 #[derive(Clone, Copy, PartialEq)]
@@ -144,11 +155,20 @@ impl AddrSpace {
 
     /// Copia `data` en el espacio del agente, en la VA dada (ya mapeada).
     /// Recorre las tablas para encontrar cada marco físico de destino.
+    ///
+    /// Ojo COW: el kernel escribe por el mapa lineal, saltándose los
+    /// permisos de la página. Si la página está compartida por fork hay
+    /// que romper el COW ANTES — si no, la escritura se colaría también
+    /// en la copia del otro agente.
     pub fn write(&mut self, va: u64, data: &[u8]) {
         let mut off = 0usize;
         while off < data.len() {
             let v = va + off as u64;
-            let entry = unsafe { self.walk(v).read() };
+            let mut entry = unsafe { self.walk(v).read() };
+            if entry & PTE_COW != 0 {
+                self.break_cow(v);
+                entry = unsafe { self.walk(v).read() };
+            }
             debug_assert!(entry & PTE_VALID != 0, "write sobre VA sin mapear");
             let pa = (entry & 0x0000_ffff_ffff_f000) + (v & (PAGE_SIZE - 1));
             let chunk = core::cmp::min(
@@ -168,59 +188,135 @@ impl AddrSpace {
 }
 
 impl AddrSpace {
-    /// Clona el espacio completo para fork(): recorre las tablas del
-    /// padre y copia cada página mapeada a un marco nuevo del hijo, con
-    /// los mismos permisos. Copia ansiosa — sin copy-on-write, y el libro
-    /// lo confiesa: COW es una optimización, no un requisito.
-    pub fn duplicate(&self) -> AddrSpace {
+    /// Clona el espacio para fork(), al estilo copy-on-write: NO copia ni
+    /// una sola página. Padre e hijo comparten los mismos marcos; las
+    /// páginas escribibles se degradan a solo-lectura con el bit COW en
+    /// AMBOS lados, y la primera escritura de cualquiera de los dos
+    /// provocará el fault que de verdad copia (`break_cow`).
+    pub fn duplicate(&mut self) -> AddrSpace {
         let mut child = AddrSpace::new();
-        self.walk_leaves(self.l0_pa, 0, 0, &mut |va, entry| {
-            let src_pa = entry & 0x0000_ffff_ffff_f000;
-            let attr_device = entry & PTE_ATTR_NORMAL == 0;
-            if attr_device {
+        Self::walk_leaves(self.l0_pa, 0, 0, &mut |va, entry_ptr| {
+            let entry = unsafe { entry_ptr.read() };
+            if entry & PTE_ATTR_NORMAL == 0 {
                 // Ventanas MMIO (solo agentes privilegiados): no se heredan.
                 return;
             }
-            let dst_pa = FRAMES.lock().alloc().expect("fork sin memoria");
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    pa_to_va(src_pa) as *const u8,
-                    pa_to_va(dst_pa) as *mut u8,
-                    PAGE_SIZE as usize,
-                );
+            let pa = entry & PA_MASK;
+            let mut flags = entry & !PA_MASK;
+            if flags & PTE_AP_RO == 0 {
+                // Escribible → RO + COW, también en el padre.
+                flags |= PTE_AP_RO | PTE_COW;
+                unsafe { entry_ptr.write(pa | flags) };
             }
-            child.frames.push(dst_pa);
-            let flags = entry & !0x0000_ffff_ffff_f000;
+            SHARED.lock().share(pa);
+            child.frames.push(pa);
             let slot = child.walk(va);
-            unsafe { slot.write(dst_pa | flags) };
+            unsafe { slot.write(pa | flags) };
         });
+        // El TLB del padre aún recuerda permisos de escritura que acabamos
+        // de retirar: purgarlos, o la primera escritura NO haría fault.
+        tlb_flush_all();
         child
     }
 
-    /// Visita cada entrada hoja (L3 válida) con su VA.
-    fn walk_leaves(&self, table_pa: u64, level: usize, va_base: u64, f: &mut impl FnMut(u64, u64)) {
-        let table = pa_to_va(table_pa) as *const u64;
+    /// Rompe el copy-on-write de la página que contiene `va`.
+    ///
+    /// Devuelve `false` si esa página no está marcada COW (el fault era
+    /// genuino y el agente merece su destino). Si lo está: con más dueños,
+    /// copia el marco y nos quedamos la copia; si ya somos el único dueño
+    /// (el otro copió antes, o murió), basta devolverle el permiso de
+    /// escritura a la página original.
+    pub fn break_cow(&mut self, va: u64) -> bool {
+        let va_page = va & !(PAGE_SIZE - 1);
+        let entry_ptr = self.walk(va_page);
+        let entry = unsafe { entry_ptr.read() };
+        if entry & PTE_VALID == 0 || entry & PTE_COW == 0 {
+            return false;
+        }
+        let pa = entry & PA_MASK;
+        let flags = (entry & !PA_MASK) & !(PTE_AP_RO | PTE_COW);
+        let mut shared = SHARED.lock();
+        if shared.sole_owner(pa) {
+            unsafe { entry_ptr.write(pa | flags) };
+        } else {
+            let new_pa = FRAMES.lock().alloc().expect("sin memoria para COW");
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    pa_to_va(pa) as *const u8,
+                    pa_to_va(new_pa) as *mut u8,
+                    PAGE_SIZE as usize,
+                );
+            }
+            shared.release(pa);
+            // Nuestro inventario apuntaba al marco compartido: ahora, a la copia.
+            match self.frames.iter_mut().find(|f| **f == pa) {
+                Some(mine) => *mine = new_pa,
+                None => crate::println!("[kernel] BUG: COW de {:#x} sin registro", pa),
+            }
+            unsafe { entry_ptr.write(new_pa | flags) };
+        }
+        tlb_flush_page(va_page);
+        true
+    }
+
+    /// Visita cada entrada hoja (L3 válida) con su VA y un puntero a la
+    /// entrada misma (para poder reescribirla in situ).
+    fn walk_leaves(table_pa: u64, level: usize, va_base: u64, f: &mut impl FnMut(u64, *mut u64)) {
+        let table = pa_to_va(table_pa) as *mut u64;
         for idx in 0..512usize {
-            let entry = unsafe { table.add(idx).read() };
+            let entry_ptr = unsafe { table.add(idx) };
+            let entry = unsafe { entry_ptr.read() };
             if entry & PTE_VALID == 0 {
                 continue;
             }
             let shift = 39 - 9 * level;
             let va = va_base | (idx as u64) << shift;
             if level == 3 {
-                f(va, entry);
+                f(va, entry_ptr);
             } else {
-                self.walk_leaves(entry & 0x0000_ffff_ffff_f000, level + 1, va, f);
+                Self::walk_leaves(entry & PA_MASK, level + 1, va, f);
             }
         }
     }
 }
 
+impl AddrSpace {
+    /// Diagnóstico: imprime el walk completo de `va` (una línea por nivel).
+    pub fn dump_walk(&self, va: u64) {
+        let mut table_pa = self.l0_pa;
+        for level in 0..4 {
+            let shift = 39 - 9 * level;
+            let idx = ((va >> shift) & 0x1ff) as usize;
+            let entry = unsafe { (pa_to_va(table_pa) as *const u64).add(idx).read() };
+            crate::println!("[kernel]   L{} tabla={:#x} [{}] = {:#018x}", level, table_pa, idx, entry);
+            if entry & PTE_VALID == 0 {
+                return;
+            }
+            table_pa = entry & PA_MASK;
+        }
+    }
+}
+
+/// Purga completa del TLB (tras degradar permisos en masa en duplicate).
+fn tlb_flush_all() {
+    unsafe { core::arch::asm!("tlbi vmalle1", "dsb ish", "isb") };
+}
+
+/// Purga una sola página (todas las ASID), tras romper su COW.
+fn tlb_flush_page(va: u64) {
+    unsafe { core::arch::asm!("tlbi vaae1, {0}", "dsb ish", "isb", in(reg) va >> 12) };
+}
+
 impl Drop for AddrSpace {
     fn drop(&mut self) {
+        // Un marco compartido por fork solo se libera cuando lo suelta su
+        // último dueño; los privados (tablas incluidas) se liberan siempre.
+        let mut shared = SHARED.lock();
         let mut fa = FRAMES.lock();
         for &pa in &self.frames {
-            fa.free(pa);
+            if shared.release(pa) && !fa.free(pa) {
+                crate::println!("[kernel] BUG: doble free de {:#x} al soltar un dominio", pa);
+            }
         }
     }
 }

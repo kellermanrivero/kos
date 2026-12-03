@@ -118,4 +118,7 @@ K$ actors call boom-x 1      # (tres veces)
 K$ actors list
 ```
 
-Queda solo mirar atrás — y la lista honesta de lo que falta. El epílogo.
+Con esto, el plan original está completo. Lo que sigue es otra cosa:
+mirar atrás (el epílogo y su lista honesta de deudas) — y empezar a
+pagarlas, un capítulo por deuda. La primera, el clásico entre los
+clásicos: el capítulo 12.
