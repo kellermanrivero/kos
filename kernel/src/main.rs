@@ -191,7 +191,11 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
                 }
                 None => println!("[kernel] sin red virtio-net"),
             }
-            bootimg::load_boot_agents(initrd, hw.uart_base, hw.initrd.unwrap().0, blk, blk2, net);
+            let rng = bootimg::probe_virtio(&hw, 4);
+            if rng.is_some() {
+                println!("[kernel] entropía virtio-rng detectada");
+            }
+            bootimg::load_boot_agents(initrd, hw.uart_base, hw.initrd.unwrap().0, blk, blk2, net, rng);
             match bootimg::spawn_posix(initrd, "bin/init", &["/bin/init"]) {
                 Some(id) => println!("[kernel] /bin/init cargado como agente {}", id),
                 None => println!("[kernel] (sin bin/init en el initramfs)"),

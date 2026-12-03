@@ -35,5 +35,6 @@
 - [Migración: un actor se muda de silo](cap30-migracion.md)
 - [El directorio de grains: nadie pregunta dónde](cap31-el-directorio.md)
 - [El cargador emigra: exec como política](cap32-el-cargador-emigra.md)
+- [virtio-rng: el driver de una tarde](cap33-virtio-rng.md)
 
 [Epílogo](epilogo.md)

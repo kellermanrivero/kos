@@ -27,6 +27,7 @@ const MANIFEST: &[(&str, usize)] = &[
     ("boot/ext2", kos_abi::agents::EXT2 as usize),
     ("boot/net", kos_abi::agents::NET as usize),
     ("boot/gdir", kos_abi::agents::GDIR as usize),
+    ("boot/rng", kos_abi::agents::RNG as usize),
 ];
 
 /// Busca un dispositivo virtio concreto (2=blk, 1=net) entre los slots
@@ -158,17 +159,19 @@ pub fn load_boot_agents(
     blk: Option<(u64, u32)>,
     blk2: Option<(u64, u32)>,
     net: Option<(u64, u32)>,
+    rng: Option<(u64, u32)>,
 ) {
     for &(path, slot) in MANIFEST {
         // Sin el dispositivo virtio, su driver (y acompañantes) sobran.
         let is_disk = slot == kos_abi::agents::BLK as usize
             || slot == kos_abi::agents::EXT2 as usize;
         let is_net = slot == kos_abi::agents::NET as usize;
-        if (is_disk && blk.is_none()) || (is_net && net.is_none()) {
+        let is_rng = slot == kos_abi::agents::RNG as usize;
+        if (is_disk && blk.is_none()) || (is_net && net.is_none()) || (is_rng && rng.is_none()) {
             continue;
         }
         let Some(entry) = cpio::find(initrd, path) else {
-            if is_disk || is_net {
+            if is_disk || is_net || is_rng {
                 continue; // initramfs antiguo sin ese driver: seguir sin él
             }
             panic!("boot image sin {path}");
@@ -187,6 +190,11 @@ pub fn load_boot_agents(
         }
         if slot == kos_abi::agents::NET as usize {
             let (base, irq) = net.unwrap();
+            x0 = base;
+            x1 = irq as u64;
+        }
+        if slot == kos_abi::agents::RNG as usize {
+            let (base, irq) = rng.unwrap();
             x0 = base;
             x1 = irq as u64;
         }

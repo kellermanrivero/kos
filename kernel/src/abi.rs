@@ -141,6 +141,7 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
             copy_to_user(a1, &ts);
             0
         }
+        278 => sys_getrandom(a0, a1), // entropía del agente rng (cap. 33)
         SYS_IOCTL => 0, // "sí, soy una terminal" — suficiente para stdio
         SYS_FCNTL => 0, // F_SETFD y compañía: asentimos
         129 | 130 => crate::signal::sys_kill(a0, a1), // kill / tkill
@@ -563,6 +564,51 @@ fn sys_faccessat(path_va: u64) -> i64 {
     0
 }
 
+/// getrandom(278): entropía de verdad, a sorbos de 32 bytes por mensaje.
+/// Sin danza de cancelación: el rng nunca aparca una petición (contesta
+/// en microsegundos), así que la espera cruda y acotada basta.
+fn sys_getrandom(buf: u64, len: u64) -> i64 {
+    let mut done = 0u64;
+    while done < len {
+        let mut m = Message::new(tag::RNG_GET);
+        m.data[0] = (len - done).min(32);
+        if ipc::ksend_raw(agents::RNG as usize, m) < 0 {
+            // Sin agente rng (arranque sin el dispositivo): que musl se
+            // entere por el camino estándar.
+            return if done > 0 { done as i64 } else { ENOSYS };
+        }
+        let r = ipc::krecv_raw(agents::RNG as u64);
+        let mut bytes = [0u8; 32];
+        let n = r.get_bytes(&mut bytes);
+        if r.tag != tag::RNG_R || n == 0 {
+            break;
+        }
+        copy_to_user(buf + done, &bytes[..n]);
+        done += n as u64;
+    }
+    done as i64
+}
+
+/// 16 bytes para AT_RANDOM: del agente rng si está; si no, el timer de
+/// siempre (un arranque sin -device virtio-rng-device sigue andando).
+fn random_seed() -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut m = Message::new(tag::RNG_GET);
+    m.data[0] = 16;
+    if ipc::ksend_raw(agents::RNG as usize, m) >= 0 {
+        let r = ipc::krecv_raw(agents::RNG as u64);
+        let mut bytes = [0u8; 32];
+        if r.tag == tag::RNG_R && r.get_bytes(&mut bytes) >= 16 {
+            out.copy_from_slice(&bytes[..16]);
+            return out;
+        }
+    }
+    let seed = crate::cpu::read_sysreg!(cntpct_el0);
+    out[..8].copy_from_slice(&seed.to_le_bytes());
+    out[8..].copy_from_slice(&(!seed).to_le_bytes());
+    out
+}
+
 /// RPC con el PEA en nombre del agente actual (misma danza que el VFS).
 fn pea_rpc(msg: Message) -> Message {
     let r = ipc::ksend(agents::PEA as usize, msg);
@@ -689,10 +735,8 @@ fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64) -> i64 {
     for i in 0..argc {
         args[i] = core::str::from_utf8(&args_buf[i].0[..args_buf[i].1]).unwrap_or("");
     }
-    let seed = crate::cpu::read_sysreg!(cntpct_el0);
-    let mut random = [0u8; 16];
-    random[..8].copy_from_slice(&seed.to_le_bytes());
-    random[8..].copy_from_slice(&(!seed).to_le_bytes());
+    // AT_RANDOM dejó de ser el timer disfrazado (cap. 33).
+    let random = random_seed();
     let (stack_img, sp) =
         kernel::ustack::build(&args[..argc], &["TERM=vt100"], &random, crate::bootimg::STACK_TOP);
     asp.write(sp, &stack_img);

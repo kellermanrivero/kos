@@ -132,6 +132,7 @@ pub mod agents {
     pub const EXT2B: u32 = 10; // el MISMO binario ext2, sobre el blk2
     pub const SILO2: u32 = 11; // segundo silo: destino de migraciones (cap. 30)
     pub const GDIR: u32 = 12; // el directorio de grains (cap. 31)
+    pub const RNG: u32 = 13; // driver de entropía virtio-rng (cap. 33)
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -213,6 +214,12 @@ pub mod tag {
     /// data[2]=fin de imagen.
     pub const EXEC_REQ: u32 = 0xae;
     pub const EXEC_R: u32 = 0xaf;
+
+    // --- entropía (cap. 33) -------------------------------------------------
+    /// "Dame hasta data[0] bytes de azar de verdad" (≤32 por mensaje).
+    /// → RNG_R: bytes inline; data[1]=cuántos dio el dispositivo.
+    pub const RNG_GET: u32 = 0xb0;
+    pub const RNG_R: u32 = 0xb1;
 
     // --- El directorio de grains (cap. 31) ----------------------------------
     /// ¿En qué silo vive este nombre? bytes=nombre, data[0]=pista (0 =

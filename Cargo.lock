@@ -63,6 +63,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rng"
+version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]
+
+[[package]]
 name = "silo"
 version = "0.1.0"
 dependencies = [
