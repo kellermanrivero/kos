@@ -142,6 +142,26 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
             0
         }
         278 => sys_getrandom(a0, a1), // entropía del agente rng (cap. 33)
+        65 => sys_readv(a0, a1, a2 as usize),
+        78 => -2, // readlinkat: aquí no hay symlinks que leer (ENOENT)
+        53 => 0, // fchmodat: los permisos son decorativos (ld hace +x)
+        166 => 0o22, // umask: el valor de toda la vida
+        165 => {
+            // getrusage: nadie ha gastado nada (144 bytes de ceros).
+            if a1 != 0 {
+                copy_to_user(a1, &[0u8; 144]);
+            }
+            0
+        }
+        163 | 261 => {
+            // getrlimit / prlimit64: aquí no hay límites (literalmente).
+            // Se contesta RLIM_INFINITY y a los programas les basta.
+            let oldp = if n == 163 { a1 } else { frame.x[3] };
+            if oldp != 0 {
+                copy_to_user(oldp, &[0xffu8; 16]);
+            }
+            0
+        }
         SYS_IOCTL => 0, // "sí, soy una terminal" — suficiente para stdio
         SYS_FCNTL => 0, // F_SETFD y compañía: asentimos
         129 | 130 => crate::signal::sys_kill(a0, a1), // kill / tkill
@@ -280,6 +300,33 @@ fn sys_writev(fd: u64, iov: u64, iovcnt: usize) -> i64 {
             return r;
         }
         total += r;
+    }
+    total
+}
+
+/// readv(65): el gemelo de lectura. El stdio de musl lee TODO por aquí
+/// (fread → readv con dos iovecs), así que sin esto binutils entero se
+/// queda mudo — el cap. 37 lo descubrió a gritos.
+fn sys_readv(fd: u64, iov: u64, iovcnt: usize) -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..iovcnt.min(64) {
+        let mut raw = [0u8; 16];
+        if !copy_from_user(iov + (i as u64) * 16, &mut raw) {
+            return EFAULT;
+        }
+        let base = u64::from_le_bytes(raw[..8].try_into().unwrap());
+        let len = u64::from_le_bytes(raw[8..].try_into().unwrap()) as usize;
+        if len == 0 {
+            continue;
+        }
+        let r = sys_read(fd, base, len);
+        if r < 0 {
+            return if total > 0 { total } else { r };
+        }
+        total += r;
+        if (r as usize) < len {
+            break; // lectura corta: no insistir con el siguiente iovec
+        }
     }
     total
 }

@@ -34,7 +34,9 @@ const ECHILD: i64 = -10;
 // kernel ya no sabe qué es un ELF: solo mapea, copia y vigila que W+X
 // siga siendo imposible de deletrear.
 
-const BIN_MAX: usize = 512 * 1024;
+// 16 MB: binutils estático cabe entero (cap. 37). El BSS del PEA paga
+// el precio una vez; el día que duela, el remedio es un grant perezoso.
+const BIN_MAX: usize = 16 * 1024 * 1024;
 static mut BIN: [u8; BIN_MAX] = [0; BIN_MAX];
 
 fn vfs_call(m: &Message) -> Option<Message> {
@@ -87,6 +89,9 @@ fn slurp(path: &[u8]) -> i64 {
     let mut close = Message::new(tag::CLOSE);
     close.data[0] = fd as u64;
     let _ = vfs_call(&close);
+    if total >= BIN_MAX {
+        return -7; // E2BIG: mejor un error honesto que una imagen truncada
+    }
     total as i64
 }
 
@@ -110,8 +115,9 @@ fn build_exec(path: &[u8]) -> Result<(u64, u64, u64), i64> {
     // La unión de permisos por página (la lección del cap. 7, ahora como
     // política de usuario): dos pasadas sobre una tabla pequeña.
     const PG: u64 = 4096;
-    const MAXPAG: usize = 512; // imágenes de hasta 2 MB de extensión
-    let mut pages = [(0u64, 0u32); MAXPAG];
+    const MAXPAG: usize = 4096; // imágenes de hasta 16 MB de extensión
+    static mut PAGES: [(u64, u32); MAXPAG] = [(0, 0); MAXPAG];
+    let pages = unsafe { &mut *core::ptr::addr_of_mut!(PAGES) };
     let mut npages = 0usize;
     let mut image_end = 0u64;
     for seg in elf.load_segments() {

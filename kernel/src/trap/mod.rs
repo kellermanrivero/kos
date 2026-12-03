@@ -269,13 +269,14 @@ fn syscall(frame: &mut TrapFrame) {
         }
         // putc de depuración (no toca x0: las demos reutilizan la letra).
         sys::DEBUG_PUTC => crate::uart::putc(frame.x[0] as u8),
-        // 93: exit(code) — el número de Linux, desde ya.
+        // 93: exit(code) — el número de Linux, desde ya. OJO (cap. 37):
+        // este arm nativo es ANTERIOR al puente, y durante 37 capítulos
+        // nadie salió por aquí (musl usa exit_group, 94). El primer
+        // binario crudo nacido de as+ld murió sin avisar al PEA y dejó
+        // a su padre esperando un zombie eterno. Mismo funeral que el
+        // puente: avisar primero, morir después.
         sys::EXIT => {
-            println!(
-                "[kernel] agente {} termina con código {}",
-                crate::task::current_id(),
-                frame.x[0]
-            );
+            crate::abi::notify_exit(frame.x[0] & 0xff);
             crate::task::exit_current();
         }
         n => {

@@ -119,10 +119,19 @@ cuando Bell Labs pensó los archivos hasta el final, le salieron
 mensajes). Inventario total en el kernel: cuatro sondeos, cuatro
 líneas de manifiesto, una syscall traducida.
 
+Y el capítulo 37 trajo el tribunal externo: GNU binutils 2.44 entero,
+estático, soltado en /host sin tocar una línea suya. Diez de once
+herramientas funcionan — incluido el ciclo completo as → ld → ejecutar
+un binario *nacido dentro de K OS* — al precio de un readv de verdad,
+seis stubs de una línea, y dos cicatrices que solo un examen ajeno
+podía encontrar: el exit nativo que mataba sin avisar al PEA (svc 93,
+intacto desde el cap. 7) y el tty durmiendo sin cinturón. `ar` se
+resiste y queda de ejercicio.
+
 Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
 la curva de `syscalls` en silicio real (24), y la otra mitad del VM
 server — tablas de páginas y pagers en espacio de usuario, la tesis
-de MINIX con todas sus consecuencias. Treinta y siete capítulos de
+de MINIX con todas sus consecuencias. Treinta y ocho capítulos de
 herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

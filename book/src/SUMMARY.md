@@ -39,5 +39,6 @@
 - [virtio-input: el dispositivo que habla primero](cap34-virtio-input.md)
 - [virtio-gpu: la pantalla también es un agente](cap35-virtio-gpu.md)
 - [9P: el protocolo que llegó treinta años antes](cap36-9p.md)
+- [binutils entero: el examen sorpresa](cap37-binutils.md)
 
 [Epílogo](epilogo.md)

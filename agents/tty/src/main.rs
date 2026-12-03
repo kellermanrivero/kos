@@ -161,20 +161,27 @@ pub extern "C" fn umain(uart_pa: u64, _x1: u64) -> ! {
 
     let mut msg = Message::new(0);
     loop {
+        // Los dos cinturones de la casa, con 30 capítulos de retraso:
+        // el FIFO se mira SIEMPRE antes de dormir (cap. 17), y la
+        // alarma convierte un despertar perdido en 50 ms de retraso en
+        // vez de una consola muda (cap. 32). El tty era de la era
+        // pre-doctrina; el primer binario nacido de as+ld (cap. 37)
+        // cambió el timing del arranque y encontró la rendija.
+        while reg_read(FR) & FR_RXFE == 0 {
+            input_byte(reg_read(DR) as u8);
+        }
+        reg_write(ICR, INT_RX | INT_RT);
+        user::irq_ack(UART_IRQ);
+        serve_pending();
+        user::timer_set(50);
+
         let from = user::receive(ANY, &mut msg);
         if from < 0 {
             continue;
         }
 
         if from as u32 == FROM_KERNEL && msg.tag == TAG_NOTIFY {
-            // La UART llamó: drenar, cocinar, limpiar y reabrir la línea.
-            while reg_read(FR) & FR_RXFE == 0 {
-                input_byte(reg_read(DR) as u8);
-            }
-            reg_write(ICR, INT_RX | INT_RT);
-            user::irq_ack(UART_IRQ);
-            serve_pending();
-            continue;
+            continue; // la cosecha vive en lo alto del bucle
         }
 
         match msg.tag {
