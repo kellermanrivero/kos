@@ -24,6 +24,8 @@ use kos_abi::EINVAL;
 const ESRCH: i64 = -3;
 const EPERM: i64 = -1;
 const EFAULT: i64 = -14;
+const EINTR_U64: u64 = (-4i64) as u64;
+const SA_RESTART: u64 = 0x1000_0000;
 
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;
@@ -115,9 +117,11 @@ pub fn post(slot: usize, sig: u64) -> i64 {
 }
 
 /// Llamado al final de cada trap de EL0: ¿hay señales que entregar?
-pub fn deliver_pending(frame: &mut TrapFrame) {
+/// `restart`: Some(x0 original) si venimos de una syscall Linux — el
+/// material para SA_RESTART (cap. 25).
+pub fn deliver_pending(frame: &mut TrapFrame, restart: Option<u64>) {
     let cur = task::current_id();
-    let (sig, handler) = {
+    let (sig, handler, want_restart) = {
         let table = agents();
         let Some(a) = table[cur].as_mut() else { return };
         if a.sig_pending == 0 || a.aspace.is_none() {
@@ -125,7 +129,7 @@ pub fn deliver_pending(frame: &mut TrapFrame) {
         }
         let sig = a.sig_pending.trailing_zeros() as u64;
         a.sig_pending &= !(1 << sig);
-        (sig, a.sig_handlers[sig as usize])
+        (sig, a.sig_handlers[sig as usize], a.sig_restart & (1 << sig) != 0)
     };
 
     if sig == SIGKILL || (handler == 0 && !default_ignores(sig)) {
@@ -135,6 +139,18 @@ pub fn deliver_pending(frame: &mut TrapFrame) {
     }
     if handler <= 1 {
         return; // ignorada (SIG_IGN o default inocuo)
+    }
+
+    // SA_RESTART (cap. 25), el truco de Linux: si la syscall acaba de
+    // devolver EINTR y este handler pidió reanudar, se rebobina el PC al
+    // `svc` y se restaura el x0 original ANTES de congelar el contexto.
+    // Cuando el sigreturn descongele, la syscall se reejecuta sola — y
+    // gracias a la danza de cancelación (cap. 20) no deja residuos.
+    if let Some(orig_x0) = restart {
+        if want_restart && frame.x[0] == EINTR_U64 {
+            frame.elr -= 4;
+            frame.x[0] = orig_x0;
+        }
     }
 
     // Handler de usuario: congelar el contexto en su pila y redirigir.
@@ -222,13 +238,20 @@ pub fn sys_sigaction(sig: u64, act_va: u64, old_va: u64) -> i64 {
         crate::abi::copy_to_user_pub(old_va, &st);
     }
     if act_va != 0 {
-        let mut h = [0u8; 8];
-        if !crate::abi::copy_from_user_pub(act_va, &mut h) {
+        // struct sigaction: handler en +0, sa_flags en +8.
+        let mut hf = [0u8; 16];
+        if !crate::abi::copy_from_user_pub(act_va, &mut hf) {
             return EFAULT;
         }
         let table = agents();
         let a = table[cur].as_mut().unwrap();
-        a.sig_handlers[sig as usize] = u64::from_le_bytes(h);
+        a.sig_handlers[sig as usize] = u64::from_le_bytes(hf[..8].try_into().unwrap());
+        let flags = u64::from_le_bytes(hf[8..].try_into().unwrap());
+        if flags & SA_RESTART != 0 {
+            a.sig_restart |= 1 << sig;
+        } else {
+            a.sig_restart &= !(1 << sig);
+        }
     }
     0
 }

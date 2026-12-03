@@ -27,5 +27,6 @@
 - [TCP: el apretón de manos con el mundo](cap22-tcp.md)
 - [Actores inmortales: monitores y el almacén de disco](cap23-actores-inmortales.md)
 - [Grano fino: desmontar el candado... y medir](cap24-grano-fino.md)
+- [SA_RESTART: la syscall que se niega a morir](cap25-sa-restart.md)
 
 [Epílogo](epilogo.md)

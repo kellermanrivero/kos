@@ -72,6 +72,9 @@ pub struct Agent {
     /// 0 = acción por defecto, 1 = ignorar, otro valor = dirección EL0.
     pub sig_pending: u64,
     pub sig_handlers: Box<[u64; 64]>,
+    /// Bit N = el handler de la señal N pidió SA_RESTART (cap. 25):
+    /// la syscall interrumpida se reejecuta en vez de devolver EINTR.
+    pub sig_restart: u64,
     /// Grants vigentes (cap. 15): permisos de copia sobre mi memoria.
     pub grants: [Option<crate::grant::Grant>; MAX_GRANTS_PER],
     /// Lock de memoria (cap. 24): serializa las mutaciones del aspace
@@ -183,6 +186,7 @@ pub fn init_idle() {
         tpidr: 0,
         sig_pending: 0,
         sig_handlers: Box::new([0; 64]),
+        sig_restart: 0,
         grants: [None; MAX_GRANTS_PER],
         mm: crate::sync::SpinLock::new(()),
         kstack_pa: 0,
@@ -249,6 +253,7 @@ pub fn spawn_at(
         tpidr: 0,
         sig_pending: 0,
         sig_handlers: Box::new([0; 64]),
+        sig_restart: 0,
         grants: [None; MAX_GRANTS_PER],
         mm: crate::sync::SpinLock::new(()),
         kstack_pa,
@@ -314,6 +319,10 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
             let table = agents();
             Box::new(*table[current_id()].as_ref().unwrap().sig_handlers)
         },
+        sig_restart: {
+            let table = agents();
+            table[current_id()].as_ref().unwrap().sig_restart
+        },
         // Los grants son transitorios (viven dentro de una syscall):
         // el hijo no hereda ninguno.
         grants: [None; MAX_GRANTS_PER],
@@ -343,6 +352,7 @@ pub fn exec_current(
         // acción por defecto y nada pendiente (POSIX manda).
         a.sig_pending = 0;
         *a.sig_handlers = [0; 64];
+        a.sig_restart = 0;
         a.grants = [None; MAX_GRANTS_PER];
         // TTBR0 apunta aún a las tablas viejas (¡ya liberadas!): cargar
         // las nuevas y purgar lo que el TLB recuerde de este ASID.

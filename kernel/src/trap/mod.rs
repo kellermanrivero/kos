@@ -124,11 +124,11 @@ fn dispatch(frame: &mut TrapFrame, kind: u64) {
             // su TrapFrame ya está completo en su pila de kernel.
             crate::task::maybe_resched();
             // Y antes de volver a EL0: ¿señales pendientes? (cap. 14)
-            crate::signal::deliver_pending(frame);
+            crate::signal::deliver_pending(frame, None);
         }
         K_EL0_SYNC => {
-            el0_sync(frame);
-            crate::signal::deliver_pending(frame);
+            let restart = el0_sync(frame);
+            crate::signal::deliver_pending(frame, restart);
         }
         K_EL1_SYNC => dump_sync(frame, "EL1"),
         _ => {
@@ -139,17 +139,26 @@ fn dispatch(frame: &mut TrapFrame, kind: u64) {
 }
 
 /// Excepción síncrona desde un agente: o es una syscall o es un fault.
-fn el0_sync(frame: &mut TrapFrame) {
+/// Devuelve Some(x0 original) si fue una syscall Linux: el material que
+/// SA_RESTART necesita para rebobinarla (cap. 25).
+fn el0_sync(frame: &mut TrapFrame) -> Option<u64> {
     let esr = read_sysreg!(esr_el1);
     let ec = (esr >> 26) & 0x3f;
     match ec {
-        0x15 => syscall(frame),
+        0x15 => {
+            let orig_x0 = frame.x[0];
+            syscall(frame);
+            return (frame.x[8] < 0x1000).then_some(orig_x0);
+        }
         // Data abort por ESCRITURA con fault de permiso: puede ser una
         // página copy-on-write. Si lo era, break_cow la arregló y el eret
         // reintenta la instrucción como si nada hubiera pasado.
         0x24 if esr & (1 << 6) != 0
             && (0x0d..=0x0f).contains(&(esr & 0x3f))
-            && crate::task::try_cow(read_sysreg!(far_el1)) => {}
+            && crate::task::try_cow(read_sysreg!(far_el1)) =>
+        {
+            None
+        }
         _ => {
             // Un fault de agente: diagnóstico y pena capital (al agente).
             let far = read_sysreg!(far_el1);
