@@ -19,5 +19,6 @@
 - [Señales: el Ctrl-C por fin mata](cap14-senales.md)
 - [Grants: datos a granel entre dominios](cap15-grants.md)
 - [El directorio actual: un interludio](cap16-el-directorio-actual.md)
+- [virtio-net: K OS sale a Internet](cap17-virtio-net.md)
 
 [Epílogo](epilogo.md)

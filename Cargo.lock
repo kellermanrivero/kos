@@ -33,6 +33,13 @@ name = "kos-fmt"
 version = "0.1.0"
 
 [[package]]
+name = "net"
+version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]
+
+[[package]]
 name = "pea"
 version = "0.1.0"
 dependencies = [

@@ -25,16 +25,18 @@ const MANIFEST: &[(&str, usize)] = &[
     ("boot/silo", kos_abi::agents::SILO as usize),
     ("boot/blk", kos_abi::agents::BLK as usize),
     ("boot/ext2", kos_abi::agents::EXT2 as usize),
+    ("boot/net", kos_abi::agents::NET as usize),
 ];
 
-/// Busca un virtio-blk entre los slots virtio-mmio del DTB.
-pub fn probe_virtio_blk(hw: &kernel::hw::Hardware) -> Option<(u64, u32)> {
+/// Busca un dispositivo virtio concreto (2=blk, 1=net) entre los slots
+/// virtio-mmio del DTB.
+pub fn probe_virtio(hw: &kernel::hw::Hardware, device_id: u32) -> Option<(u64, u32)> {
     for slot in hw.virtio_slots() {
         let base = pa_to_va(slot.base);
         // SAFETY: región MMIO anunciada por el DTB, mapeada como Device.
         let magic = unsafe { core::ptr::read_volatile(base as *const u32) };
         let device = unsafe { core::ptr::read_volatile((base + 8) as *const u32) };
-        if magic == 0x7472_6976 && device == 2 {
+        if magic == 0x7472_6976 && device == device_id {
             return Some((slot.base, slot.irq));
         }
     }
@@ -127,17 +129,19 @@ pub fn load_boot_agents(
     uart_pa: u64,
     initrd_pa: u64,
     blk: Option<(u64, u32)>,
+    net: Option<(u64, u32)>,
 ) {
     for &(path, slot) in MANIFEST {
-        // Sin disco virtio, el driver y su sistema de archivos sobran.
+        // Sin el dispositivo virtio, su driver (y acompañantes) sobran.
         let is_disk = slot == kos_abi::agents::BLK as usize
             || slot == kos_abi::agents::EXT2 as usize;
-        if is_disk && blk.is_none() {
+        let is_net = slot == kos_abi::agents::NET as usize;
+        if (is_disk && blk.is_none()) || (is_net && net.is_none()) {
             continue;
         }
         let Some(entry) = cpio::find(initrd, path) else {
-            if is_disk {
-                continue; // initramfs antiguo sin boot/blk: seguir sin disco
+            if is_disk || is_net {
+                continue; // initramfs antiguo sin ese driver: seguir sin él
             }
             panic!("boot image sin {path}");
         };
@@ -150,6 +154,11 @@ pub fn load_boot_agents(
         }
         if slot == kos_abi::agents::BLK as usize {
             let (base, irq) = blk.unwrap();
+            x0 = base;
+            x1 = irq as u64;
+        }
+        if slot == kos_abi::agents::NET as usize {
+            let (base, irq) = net.unwrap();
             x0 = base;
             x1 = irq as u64;
         }

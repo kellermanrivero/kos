@@ -102,6 +102,7 @@ pub mod agents {
     pub const BLK: u32 = 5; // driver de disco virtio-blk
     pub const EXT2: u32 = 6; // sistema de archivos del disco
     pub const SILO: u32 = 7; // runtime de agentes ligeros
+    pub const NET: u32 = 8; // driver de red virtio-net + UDP/IP mínimo
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -168,6 +169,23 @@ pub mod tag {
     /// getcwd. → GETCWD_R: bytes = ruta absoluta (sin NUL).
     pub const GETCWD: u32 = 0x76;
     pub const GETCWD_R: u32 = 0x77;
+
+    // --- Red: UDP sobre virtio-net (cap. 17) ------------------------------
+    /// Enviar un datagrama: data[0]=IPv4 destino (u32, estilo 0x0A000203),
+    /// data[1]=(puerto destino<<16)|puerto origen, data[2]=longitud,
+    /// data[3]=grant id (solo-lectura, del remitente) con la carga.
+    /// → NET_UDP_SEND_R: data[0]=0 o -errno.
+    pub const NET_UDP_SEND: u32 = 0x90;
+    pub const NET_UDP_SEND_R: u32 = 0x91;
+    /// Esperar un datagrama: data[0]=puerto local, data[1]=grant id (de
+    /// escritura, del remitente) donde dejar la carga, data[2]=capacidad.
+    /// → NET_UDP_RECV_R: data[0]=bytes o -errno, data[1]=IP origen,
+    /// data[2]=puerto origen. (Se aparca hasta que llegue algo.)
+    pub const NET_UDP_RECV: u32 = 0x92;
+    pub const NET_UDP_RECV_R: u32 = 0x93;
+    /// → data[0]=IP propia, data[1]=IP del gateway, data[2]=IP del DNS.
+    pub const NET_INFO: u32 = 0x94;
+    pub const NET_INFO_R: u32 = 0x95;
 
     // --- Transferencia masiva con grants (cap. 15) ------------------------
     /// read() grande: data[0]=fd, data[1]=len, data[2]=grant id (el dueño

@@ -43,7 +43,9 @@ el libro ya pagó quedan tachadas, con su capítulo:
 5. ~~**cwd y `cd`**~~ — pagada en el **capítulo 16**: el estado por dueño
    en el VFS, la normalización de rutas, y el porqué eterno de que `cd`
    sea un builtin.
-6. **virtio-net** — el driver es primo hermano del blk; encima, UDP.
+6. ~~**virtio-net**~~ — pagada en el **capítulo 17**: dos virtqueues,
+   ARP + IPv4 + UDP en el agente, y `dns example.com` contra tu resolver
+   real. TCP queda como el ejercicio estrella.
 7. **SMP** — despertar los otros cores (`sev`), un lock de verdad en el
    planificador, y el modelo de actores demostrando por qué escala.
 8. **El silo adulto** — links, monitores, estrategias de supervisión,
@@ -62,8 +64,10 @@ recuerda el programa anterior tras exec (9), el dispositivo virtio
 escondido en el último slot con su offset dentro de página (10), los
 contadores que pisaron la carga útil del mensaje (11), el TPIDR_EL0
 sin conmutar que dejó a cada proceso escribiendo su errno en el TLS de
-otro — en silencio durante cinco capítulos (12), y el READ aparcado de
-un muerto comiéndose la siguiente línea del teclado (14). Ningún manual
-los cuenta; todos los sistemas reales los tienen.
+otro — en silencio durante cinco capítulos (12), el READ aparcado de
+un muerto comiéndose la siguiente línea del teclado (14), y el wakeup
+perdido del driver de red: la respuesta ya estaba en el anillo,
+anunciada por una notificación que otro bucle se había tragado (17).
+Ningún manual los cuenta; todos los sistemas reales los tienen.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

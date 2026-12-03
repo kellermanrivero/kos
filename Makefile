@@ -7,7 +7,7 @@ INITRAMFS:= target/initramfs.cpio
 DISK     := target/disk.img
 MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)
 OBJCOPY  := aarch64-none-elf-objcopy
-AGENTS   := pea vfs tty ramfs blk ext2 silo
+AGENTS   := pea vfs tty ramfs blk ext2 silo net
 
 .PHONY: all build agents userland initramfs run gdb test clippy book serve-book clean
 
@@ -47,7 +47,8 @@ disk:
 run: build initramfs disk
 	scripts/run-qemu.sh $(IMAGE) -initrd $(INITRAMFS) \
 	  -drive if=none,file=$(DISK),format=raw,id=hd0 \
-	  -device virtio-blk-device,drive=hd0
+	  -device virtio-blk-device,drive=hd0 \
+	  -netdev user,id=n0 -device virtio-net-device,netdev=n0
 
 # Espera a gdb/lldb en :1234 (usar `aarch64-none-elf-gdb $(KERNEL)` + target remote :1234)
 gdb: build initramfs

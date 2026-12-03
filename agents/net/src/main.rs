@@ -1,0 +1,478 @@
+//! El agente net: driver virtio-net + una pila UDP/IP de bolsillo.
+//!
+//! Primo hermano del blk (cap. 10): mismo transporte virtio-mmio legacy,
+//! pero con DOS colas — la 0 recibe (el driver publica buffers vacíos y
+//! el dispositivo los rellena), la 1 transmite. Encima del cable viven
+//! las tres capas mínimas para hablar con el mundo de QEMU (slirp):
+//! ARP (¿qué MAC tiene esta IP?), IPv4 (con su checksum de 1981) y UDP
+//! (cuyo checksum es, legalmente, opcional — y esta casa lo aprovecha).
+//!
+//! La red de usuario de QEMU regala direcciones fijas: nosotros somos
+//! 10.0.2.15, el gateway 10.0.2.2 y el DNS 10.0.2.3. Sin DHCP: educación
+//! antes que burocracia.
+//!
+//! Protocolo hacia arriba: NET_UDP_SEND / NET_UDP_RECV, con la carga
+//! viajando por grants (cap. 15) — los mensajes solo llevan la orden.
+
+#![no_std]
+#![no_main]
+
+use core::sync::atomic::{fence, Ordering};
+use kos_abi::{tag, user, Message, ANY, FROM_KERNEL, TAG_NOTIFY};
+
+const MMIO: u64 = 0x2000_0000;
+const DMA_VA: u64 = 0x3000_0000;
+const QSIZE: usize = 8;
+
+const OUR_IP: u32 = 0x0a00_020f; // 10.0.2.15
+const GW_IP: u32 = 0x0a00_0202; // 10.0.2.2
+const DNS_IP: u32 = 0x0a00_0203; // 10.0.2.3
+
+// Registros virtio-mmio (legacy).
+const MAGIC: u64 = 0x00;
+const VERSION: u64 = 0x04;
+const DEVICE_ID: u64 = 0x08;
+const GUEST_FEATURES: u64 = 0x20;
+const GUEST_PAGE_SIZE: u64 = 0x28;
+const QUEUE_SEL: u64 = 0x30;
+const QUEUE_NUM: u64 = 0x38;
+const QUEUE_ALIGN: u64 = 0x3c;
+const QUEUE_PFN: u64 = 0x40;
+const QUEUE_NOTIFY: u64 = 0x50;
+const INT_STATUS: u64 = 0x60;
+const INT_ACK: u64 = 0x64;
+const STATUS: u64 = 0x70;
+const CONFIG: u64 = 0x100; // los 6 primeros bytes: nuestra MAC
+
+const ST_ACK: u32 = 1;
+const ST_DRIVER: u32 = 2;
+const ST_DRIVER_OK: u32 = 4;
+
+// Región DMA (10 páginas):
+//   anillo RX @ 0 · anillo TX @ 8192 · 8 buffers RX de 2 KB @ 16384 ·
+//   1 buffer TX @ 32768. Cada buffer: [cabecera virtio-net 10 B][trama].
+const RX_RING: u64 = 0;
+const TX_RING: u64 = 8192;
+const RX_BUFS: u64 = 16384;
+const TX_BUF: u64 = 32768;
+const BUF_SZ: u64 = 2048;
+const VNET_HDR: usize = 10;
+
+static mut REG_BASE: u64 = MMIO;
+
+fn reg_read(off: u64) -> u32 {
+    unsafe { core::ptr::read_volatile((REG_BASE + off) as *const u32) }
+}
+fn reg_write(off: u64, v: u32) {
+    unsafe { core::ptr::write_volatile((REG_BASE + off) as *mut u32, v) }
+}
+fn dma_write<T>(off: u64, v: T) {
+    unsafe { core::ptr::write_volatile((DMA_VA + off) as *mut T, v) }
+}
+fn dma_read<T: Copy>(off: u64) -> T {
+    unsafe { core::ptr::read_volatile((DMA_VA + off) as *const T) }
+}
+fn buf_slice(off: u64, len: usize) -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut((DMA_VA + off) as *mut u8, len) }
+}
+
+// ------------------------------------------------------- el driver ------
+
+struct Net {
+    dma_pa: u64,
+    irq: u32,
+    mac: [u8; 6],
+    rx_avail: u16,
+    rx_used: u16,
+    tx_avail: u16,
+    tx_used: u16,
+}
+
+/// Escribe un descriptor en el anillo `ring` (RX_RING o TX_RING).
+fn desc(ring: u64, i: u64, addr: u64, len: u32, flags: u16) {
+    let base = ring + i * 16;
+    dma_write::<u64>(base, addr);
+    dma_write::<u32>(base + 8, len);
+    dma_write::<u16>(base + 12, flags);
+    dma_write::<u16>(base + 14, 0);
+}
+
+impl Net {
+    fn init(mmio_pa: u64, irq: u32) -> Net {
+        user::map_phys(mmio_pa & !0xfff, MMIO, 0x1000);
+        unsafe { REG_BASE = MMIO + (mmio_pa & 0xfff) };
+        assert!(reg_read(MAGIC) == 0x7472_6976, "no es virtio");
+        assert!(reg_read(DEVICE_ID) == 1, "no es una tarjeta de red");
+        assert!(reg_read(VERSION) == 1, "transporte no-legacy");
+
+        let dma_pa = user::alloc_dma(DMA_VA, 10 * 4096);
+        assert!(dma_pa > 0, "sin memoria DMA");
+        let dma_pa = dma_pa as u64;
+
+        reg_write(STATUS, 0);
+        reg_write(STATUS, ST_ACK);
+        reg_write(STATUS, ST_ACK | ST_DRIVER);
+        reg_write(GUEST_FEATURES, 0); // sin lujos: cabecera de 10 bytes
+        reg_write(GUEST_PAGE_SIZE, 4096);
+
+        reg_write(QUEUE_SEL, 0); // RX
+        reg_write(QUEUE_NUM, QSIZE as u32);
+        reg_write(QUEUE_ALIGN, 4096);
+        reg_write(QUEUE_PFN, ((dma_pa + RX_RING) >> 12) as u32);
+
+        reg_write(QUEUE_SEL, 1); // TX
+        reg_write(QUEUE_NUM, QSIZE as u32);
+        reg_write(QUEUE_ALIGN, 4096);
+        reg_write(QUEUE_PFN, ((dma_pa + TX_RING) >> 12) as u32);
+
+        reg_write(STATUS, ST_ACK | ST_DRIVER | ST_DRIVER_OK);
+
+        let mut mac = [0u8; 6];
+        for (i, b) in mac.iter_mut().enumerate() {
+            *b = unsafe {
+                core::ptr::read_volatile((REG_BASE + CONFIG + i as u64) as *const u8)
+            };
+        }
+
+        let mut net =
+            Net { dma_pa, irq, mac, rx_avail: 0, rx_used: 0, tx_avail: 0, tx_used: 0 };
+        // Publicar los 8 buffers de recepción: el cartero ya puede llamar.
+        for i in 0..QSIZE as u64 {
+            desc(RX_RING, i, net.dma_pa + RX_BUFS + i * BUF_SZ, BUF_SZ as u32, 2); // WRITE
+            dma_write::<u16>(RX_RING + 128 + 4 + i * 2, i as u16);
+        }
+        net.rx_avail = QSIZE as u16;
+        fence(Ordering::SeqCst);
+        dma_write::<u16>(RX_RING + 128 + 2, net.rx_avail);
+        reg_write(QUEUE_NOTIFY, 0);
+
+        user::irq_subscribe(irq);
+        net
+    }
+
+    fn irq_drain(&mut self) {
+        reg_write(INT_ACK, reg_read(INT_STATUS));
+        user::irq_ack(self.irq);
+    }
+
+    /// ¿Hay una trama recibida? Devuelve (id de buffer, longitud de trama).
+    fn rx_pop(&mut self) -> Option<(u64, usize)> {
+        let used_idx: u16 = dma_read(RX_RING + 4096 + 2);
+        if used_idx == self.rx_used {
+            return None;
+        }
+        let slot = (self.rx_used as u64 % QSIZE as u64) * 8;
+        let id: u32 = dma_read(RX_RING + 4096 + 4 + slot);
+        let len: u32 = dma_read(RX_RING + 4096 + 4 + slot + 4);
+        self.rx_used = self.rx_used.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        (len as usize > VNET_HDR).then_some((id as u64, len as usize - VNET_HDR))
+    }
+
+    /// Devuelve el buffer `id` al anillo de recepción.
+    fn rx_repost(&mut self, id: u64) {
+        dma_write::<u16>(RX_RING + 128 + 4 + (self.rx_avail as u64 % QSIZE as u64) * 2, id as u16);
+        fence(Ordering::SeqCst);
+        self.rx_avail = self.rx_avail.wrapping_add(1);
+        dma_write::<u16>(RX_RING + 128 + 2, self.rx_avail);
+        reg_write(QUEUE_NOTIFY, 0);
+    }
+
+    /// Transmite la trama ya escrita en TX_BUF (tras la cabecera virtio).
+    fn tx(&mut self, frame_len: usize) {
+        for i in 0..VNET_HDR as u64 {
+            dma_write::<u8>(TX_BUF + i, 0);
+        }
+        desc(TX_RING, 0, self.dma_pa + TX_BUF, (VNET_HDR + frame_len) as u32, 0);
+        dma_write::<u16>(TX_RING + 128 + 4, 0);
+        fence(Ordering::SeqCst);
+        self.tx_avail = self.tx_avail.wrapping_add(1);
+        dma_write::<u16>(TX_RING + 128 + 2, self.tx_avail);
+        fence(Ordering::SeqCst);
+        reg_write(QUEUE_NOTIFY, 1);
+        // Esperar a que el dispositivo consuma (reutilizamos el buffer).
+        // OJO: este receive puede tragarse una notificación que también
+        // anunciaba paquetes RX — por eso todo el mundo sondea el anillo
+        // antes de dormirse (la cicatriz del wakeup perdido, cap. 17).
+        let mut msg = Message::new(0);
+        while dma_read::<u16>(TX_RING + 4096 + 2) == self.tx_used {
+            user::receive(FROM_KERNEL as u64, &mut msg);
+            self.irq_drain();
+        }
+        self.tx_used = dma_read::<u16>(TX_RING + 4096 + 2);
+    }
+}
+
+// --------------------------------------------------- la pila de red -----
+
+fn be16(v: u16) -> [u8; 2] {
+    v.to_be_bytes()
+}
+fn rd16(b: &[u8], o: usize) -> u16 {
+    u16::from_be_bytes([b[o], b[o + 1]])
+}
+fn rd32(b: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// El checksum de Internet (RFC 1071): suma de a 16 bits con acarreo.
+fn csum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += rd16(data, i) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Caché ARP minúscula: solo hablamos con el gateway y el DNS.
+static mut ARP: [(u32, [u8; 6], bool); 2] = [(GW_IP, [0; 6], false), (DNS_IP, [0; 6], false)];
+
+fn arp_cache() -> &'static mut [(u32, [u8; 6], bool); 2] {
+    unsafe { &mut *core::ptr::addr_of_mut!(ARP) }
+}
+
+fn eth_header(out: &mut [u8], dst: &[u8; 6], mac: &[u8; 6], ethertype: u16) {
+    out[0..6].copy_from_slice(dst);
+    out[6..12].copy_from_slice(mac);
+    out[12..14].copy_from_slice(&be16(ethertype));
+}
+
+/// Envía una petición ARP "¿quién tiene `ip`?".
+fn arp_request(net: &mut Net, ip: u32) {
+    let f = buf_slice(TX_BUF + VNET_HDR as u64, 42);
+    eth_header(f, &[0xff; 6], &net.mac.clone(), 0x0806);
+    f[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]); // eth/ipv4/req
+    let mac = net.mac;
+    f[22..28].copy_from_slice(&mac);
+    f[28..32].copy_from_slice(&OUR_IP.to_be_bytes());
+    f[32..38].fill(0);
+    f[38..42].copy_from_slice(&ip.to_be_bytes());
+    net.tx(42);
+}
+
+/// Procesa una trama recibida. Devuelve Some(..) si era un UDP para
+/// nosotros: (puerto destino, ip origen, puerto origen, offset, len)
+/// con offset/len señalando la carga DENTRO del buffer de recepción.
+fn handle_frame(net: &mut Net, buf_off: u64, len: usize) -> Option<(u16, u32, u16, u64, usize)> {
+    let f = buf_slice(buf_off, len);
+    if len < 14 {
+        return None;
+    }
+    match rd16(f, 12) {
+        0x0806 if len >= 42 => {
+            // ARP. ¿Respuesta? A la caché. ¿Petición por nuestra IP? Contestar.
+            let op = rd16(f, 20);
+            let sender_ip = rd32(f, 28);
+            let mut sender_mac = [0u8; 6];
+            sender_mac.copy_from_slice(&f[22..28]);
+            for e in arp_cache().iter_mut() {
+                if e.0 == sender_ip {
+                    e.1 = sender_mac;
+                    e.2 = true;
+                }
+            }
+            if op == 1 && rd32(f, 38) == OUR_IP {
+                let mac = net.mac;
+                let r = buf_slice(TX_BUF + VNET_HDR as u64, 42);
+                eth_header(r, &sender_mac, &mac, 0x0806);
+                r[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]); // reply
+                r[22..28].copy_from_slice(&mac);
+                r[28..32].copy_from_slice(&OUR_IP.to_be_bytes());
+                r[32..38].copy_from_slice(&sender_mac);
+                r[38..42].copy_from_slice(&sender_ip.to_be_bytes());
+                net.tx(42);
+            }
+            None
+        }
+        0x0800 if len >= 34 => {
+            // IPv4. Solo UDP, solo para nosotros, sin fragmentos.
+            let ihl = ((f[14] & 0xf) as usize) * 4;
+            if f[23] != 17 || rd32(f, 30) != OUR_IP {
+                return None;
+            }
+            let udp = 14 + ihl;
+            if len < udp + 8 {
+                return None;
+            }
+            let src_ip = rd32(f, 26);
+            let src_port = rd16(f, udp);
+            let dst_port = rd16(f, udp + 2);
+            let ulen = (rd16(f, udp + 4) as usize).saturating_sub(8);
+            let ulen = ulen.min(len - udp - 8);
+            Some((dst_port, src_ip, src_port, buf_off + (udp + 8) as u64, ulen))
+        }
+        _ => None,
+    }
+}
+
+/// MAC del siguiente salto para `dst_ip` (ARP con reintentos).
+fn next_hop_mac(net: &mut Net, dst_ip: u32) -> Option<[u8; 6]> {
+    let hop = if dst_ip & 0xffff_ff00 == 0x0a00_0200 { dst_ip } else { GW_IP };
+    // El DNS y el gateway comparten caché; otro destino usa la del gateway.
+    let want = if hop == DNS_IP { DNS_IP } else { GW_IP };
+    for _try in 0..4 {
+        if let Some(e) = arp_cache().iter().find(|e| e.0 == want && e.2) {
+            return Some(e.1);
+        }
+        arp_request(net, want);
+        // Dar unas vueltas al cartero: slirp contesta casi al instante.
+        // OJO con el wakeup perdido: tx() pudo consumir la notificación
+        // que también anunciaba la respuesta — por eso se mira el anillo
+        // ANTES de dormirse, siempre.
+        let mut msg = Message::new(0);
+        for _ in 0..8 {
+            while let Some((id, len)) = net.rx_pop() {
+                let _ = handle_frame(net, RX_BUFS + id * BUF_SZ + VNET_HDR as u64, len);
+                net.rx_repost(id);
+            }
+            if arp_cache().iter().any(|e| e.0 == want && e.2) {
+                break;
+            }
+            user::receive(FROM_KERNEL as u64, &mut msg);
+            net.irq_drain();
+        }
+    }
+    arp_cache().iter().find(|e| e.0 == want && e.2).map(|e| e.1)
+}
+
+/// Construye y envía un datagrama UDP con la carga ya en `payload`.
+fn udp_send(net: &mut Net, dst_ip: u32, dst_port: u16, src_port: u16, payload: &[u8]) -> i64 {
+    let Some(dst_mac) = next_hop_mac(net, dst_ip) else {
+        return -113; // -EHOSTUNREACH: nadie contestó al ARP
+    };
+    let ip_len = 20 + 8 + payload.len();
+    let mac = net.mac;
+    let f = buf_slice(TX_BUF + VNET_HDR as u64, 14 + ip_len);
+    eth_header(f, &dst_mac, &mac, 0x0800);
+    // IPv4: versión 4, IHL 5, TTL 64, proto UDP.
+    f[14] = 0x45;
+    f[15] = 0;
+    f[16..18].copy_from_slice(&be16(ip_len as u16));
+    f[18..20].copy_from_slice(&be16(0x4b4f)); // ident: "KO"
+    f[20..22].copy_from_slice(&be16(0x4000)); // DF
+    f[22] = 64;
+    f[23] = 17;
+    f[24..26].fill(0);
+    f[26..30].copy_from_slice(&OUR_IP.to_be_bytes());
+    f[30..34].copy_from_slice(&dst_ip.to_be_bytes());
+    let ck = csum(&f[14..34]);
+    f[24..26].copy_from_slice(&ck.to_be_bytes());
+    // UDP: checksum 0 = "no lo calculé", y es perfectamente legal en v4.
+    f[34..36].copy_from_slice(&be16(src_port));
+    f[36..38].copy_from_slice(&be16(dst_port));
+    f[38..40].copy_from_slice(&be16((8 + payload.len()) as u16));
+    f[40..42].fill(0);
+    f[42..42 + payload.len()].copy_from_slice(payload);
+    net.tx(14 + ip_len);
+    0
+}
+
+// ------------------------------------------------- el bucle servidor ----
+
+/// RECV aparcados: (quién, puerto, grant id, capacidad).
+static mut PARKED: [Option<(u32, u16, u32, usize)>; 8] = [None; 8];
+
+fn parked() -> &'static mut [Option<(u32, u16, u32, usize)>; 8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(PARKED) }
+}
+
+/// Entrega un UDP recibido a quien lo esperaba (gcopy a su grant).
+fn deliver(dst_port: u16, src_ip: u32, src_port: u16, pay_off: u64, len: usize) {
+    for slot in parked().iter_mut() {
+        if let Some((who, port, gid, cap)) = *slot {
+            if port == dst_port {
+                let n = len.min(cap);
+                let r = user::gcopy(who, gid, 0, DMA_VA + pay_off, n as u64, true);
+                let mut reply = Message::new(tag::NET_UDP_RECV_R);
+                reply.data[0] = if r < 0 { r as u64 } else { n as u64 };
+                reply.data[1] = src_ip as u64;
+                reply.data[2] = src_port as u64;
+                user::send(who, &reply);
+                *slot = None;
+                return;
+            }
+        }
+    }
+    // Nadie escuchaba ese puerto: el datagrama se evapora (es UDP).
+}
+
+fn poll_rx(net: &mut Net) {
+    while let Some((id, len)) = net.rx_pop() {
+        let off = RX_BUFS + id * BUF_SZ + VNET_HDR as u64;
+        if let Some((dport, sip, sport, pay, plen)) = handle_frame(net, off, len) {
+            deliver(dport, sip, sport, pay, plen);
+        }
+        net.rx_repost(id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
+    let mut net = Net::init(mmio_pa, irq as u32);
+    user::debug_print("[net] virtio-net listo (10.0.2.15)\n");
+    // Calentar la caché ARP del gateway desde el arranque.
+    let _ = next_hop_mac(&mut net, GW_IP);
+
+    let mut msg = Message::new(0);
+    loop {
+        // Mirar el anillo antes de dormirse: una notificación consumida
+        // dentro de tx() pudo traer también paquetes (wakeup perdido).
+        poll_rx(&mut net);
+        let from = user::receive(ANY, &mut msg);
+        if from < 0 {
+            continue;
+        }
+        if from as u32 == FROM_KERNEL && msg.tag == TAG_NOTIFY {
+            net.irq_drain();
+            poll_rx(&mut net);
+            continue;
+        }
+        let from = from as u32;
+        let mut reply = Message::new(0);
+        reply.corr = msg.corr;
+
+        match msg.tag {
+            tag::NET_UDP_SEND => {
+                reply.tag = tag::NET_UDP_SEND_R;
+                let (ip, ports, len, gid) =
+                    (msg.data[0] as u32, msg.data[1], msg.data[2] as usize, msg.data[3] as u32);
+                let mut payload = [0u8; 1024];
+                let n = len.min(1024);
+                reply.data[0] = (if user::gcopy(from, gid, 0, payload.as_mut_ptr() as u64, n as u64, false) < 0 {
+                    -14i64 // EFAULT
+                } else {
+                    udp_send(&mut net, ip, (ports >> 16) as u16, ports as u16, &payload[..n])
+                }) as u64;
+            }
+            tag::NET_UDP_RECV => {
+                let (port, gid, cap) =
+                    (msg.data[0] as u16, msg.data[1] as u32, msg.data[2] as usize);
+                if let Some(slot) = parked().iter_mut().find(|s| s.is_none()) {
+                    *slot = Some((from, port, gid, cap));
+                } else {
+                    reply.tag = tag::NET_UDP_RECV_R;
+                    reply.data[0] = (-11i64) as u64; // EAGAIN
+                    user::send(from, &reply);
+                }
+                poll_rx(&mut net); // por si ya había llegado
+                continue;
+            }
+            tag::NET_INFO => {
+                reply.tag = tag::NET_INFO_R;
+                reply.data[0] = OUR_IP as u64;
+                reply.data[1] = GW_IP as u64;
+                reply.data[2] = DNS_IP as u64;
+            }
+            _ => continue,
+        }
+        user::send(from, &reply);
+    }
+}
