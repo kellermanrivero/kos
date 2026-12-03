@@ -199,6 +199,10 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
             if input.is_some() {
                 println!("[kernel] teclado virtio-input detectado");
             }
+            let gpu = bootimg::probe_virtio(&hw, 16);
+            if gpu.is_some() {
+                println!("[kernel] pantalla virtio-gpu detectada");
+            }
             bootimg::load_boot_agents(
                 initrd,
                 hw.uart_base,
@@ -208,6 +212,7 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
                 net,
                 rng,
                 input,
+                gpu,
             );
             match bootimg::spawn_posix(initrd, "bin/init", &["/bin/init"]) {
                 Some(id) => println!("[kernel] /bin/init cargado como agente {}", id),

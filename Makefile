@@ -8,7 +8,7 @@ DISK     := target/disk.img
 DISK2    := target/disk2.img
 MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)
 OBJCOPY  := aarch64-none-elf-objcopy
-AGENTS   := pea vfs tty ramfs blk ext2 silo net gdir rng input
+AGENTS   := pea vfs tty ramfs blk ext2 silo net gdir rng input gpu
 
 .PHONY: all build agents userland initramfs disk redisk run gdb test clippy book serve-book clean
 
@@ -70,7 +70,8 @@ run: build initramfs disk
 	  -device virtio-blk-device,drive=hd1 \
 	  -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
 	  -device virtio-rng-device \
-	  -device virtio-keyboard-device
+	  -device virtio-keyboard-device \
+	  -device virtio-gpu-device
 
 # Espera a gdb/lldb en :1234 (usar `aarch64-none-elf-gdb $(KERNEL)` + target remote :1234)
 gdb: build initramfs

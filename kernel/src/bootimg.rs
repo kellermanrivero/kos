@@ -29,6 +29,7 @@ const MANIFEST: &[(&str, usize)] = &[
     ("boot/gdir", kos_abi::agents::GDIR as usize),
     ("boot/rng", kos_abi::agents::RNG as usize),
     ("boot/input", kos_abi::agents::INPUT as usize),
+    ("boot/gpu", kos_abi::agents::GPU as usize),
 ];
 
 /// Busca un dispositivo virtio concreto (2=blk, 1=net) entre los slots
@@ -162,23 +163,26 @@ pub fn load_boot_agents(
     net: Option<(u64, u32)>,
     rng: Option<(u64, u32)>,
     input: Option<(u64, u32)>,
+    gpu: Option<(u64, u32)>,
 ) {
     for &(path, slot) in MANIFEST {
         // Sin el dispositivo virtio, su driver (y acompañantes) sobran.
         let is_disk = slot == kos_abi::agents::BLK as usize
             || slot == kos_abi::agents::EXT2 as usize;
         let is_net = slot == kos_abi::agents::NET as usize;
-        let is_rng = slot == kos_abi::agents::RNG as usize;
-        let is_input = slot == kos_abi::agents::INPUT as usize;
-        if (is_disk && blk.is_none())
-            || (is_net && net.is_none())
-            || (is_rng && rng.is_none())
-            || (is_input && input.is_none())
-        {
+        // Los drivers "uno a uno" (cap. 33+): slot ↔ su virtio opcional.
+        let dev = match slot {
+            s if s == kos_abi::agents::NET as usize => Some(&net),
+            s if s == kos_abi::agents::RNG as usize => Some(&rng),
+            s if s == kos_abi::agents::INPUT as usize => Some(&input),
+            s if s == kos_abi::agents::GPU as usize => Some(&gpu),
+            _ => None,
+        };
+        if (is_disk && blk.is_none()) || dev.map_or(false, |d| d.is_none()) {
             continue;
         }
         let Some(entry) = cpio::find(initrd, path) else {
-            if is_disk || is_net || is_rng || is_input {
+            if is_disk || dev.is_some() {
                 continue; // initramfs antiguo sin ese driver: seguir sin él
             }
             panic!("boot image sin {path}");
@@ -195,18 +199,8 @@ pub fn load_boot_agents(
             x0 = base;
             x1 = irq as u64;
         }
-        if slot == kos_abi::agents::NET as usize {
-            let (base, irq) = net.unwrap();
-            x0 = base;
-            x1 = irq as u64;
-        }
-        if slot == kos_abi::agents::RNG as usize {
-            let (base, irq) = rng.unwrap();
-            x0 = base;
-            x1 = irq as u64;
-        }
-        if slot == kos_abi::agents::INPUT as usize {
-            let (base, irq) = input.unwrap();
+        if let Some(d) = dev {
+            let (base, irq) = d.unwrap();
             x0 = base;
             x1 = irq as u64;
         }

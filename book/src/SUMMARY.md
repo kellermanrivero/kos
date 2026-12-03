@@ -37,5 +37,6 @@
 - [El cargador emigra: exec como política](cap32-el-cargador-emigra.md)
 - [virtio-rng: el driver de una tarde](cap33-virtio-rng.md)
 - [virtio-input: el dispositivo que habla primero](cap34-virtio-input.md)
+- [virtio-gpu: la pantalla también es un agente](cap35-virtio-gpu.md)
 
 [Epílogo](epilogo.md)

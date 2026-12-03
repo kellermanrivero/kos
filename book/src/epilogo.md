@@ -111,12 +111,14 @@ Con el cargador fuera del kernel, tocaba demostrar la tesis en vivo:
 que un driver nuevo es `cargo new` más una línea de manifiesto. El
 plan: ~~virtio-rng~~ (33: el driver de una tarde — y AT_RANDOM dejó de
 ser el timer disfrazado), ~~virtio-input~~ (34: el dispositivo que
-habla primero, y el driver bilingüe legacy/modern), virtio-gpu y 9p.
+habla primero, y el driver bilingüe legacy/modern), ~~virtio-gpu~~
+(35: la pantalla se gobierna por mensajes — y una K color óxido en el
+scanout) y 9p.
 
 Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
 la curva de `syscalls` en silicio real (24), y la otra mitad del VM
 server — tablas de páginas y pagers en espacio de usuario, la tesis
-de MINIX con todas sus consecuencias. Treinta y cinco capítulos de
+de MINIX con todas sus consecuencias. Treinta y seis capítulos de
 herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

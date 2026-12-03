@@ -134,6 +134,7 @@ pub mod agents {
     pub const GDIR: u32 = 12; // el directorio de grains (cap. 31)
     pub const RNG: u32 = 13; // driver de entropía virtio-rng (cap. 33)
     pub const INPUT: u32 = 14; // driver de teclado virtio-input (cap. 34)
+    pub const GPU: u32 = 15; // driver de pantalla virtio-gpu (cap. 35)
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -227,6 +228,18 @@ pub mod tag {
     /// → INPUT_EV_R: data[0] = type<<48 | code<<32 | value (estilo evdev).
     pub const INPUT_NEXT: u32 = 0xb2;
     pub const INPUT_EV_R: u32 = 0xb3;
+
+    // --- pantalla (cap. 35) -------------------------------------------------
+    /// ¿Cuánto mide? → GPU_INFO_R: data[0]=ancho, data[2]=alto.
+    pub const GPU_INFO: u32 = 0xb4;
+    pub const GPU_INFO_R: u32 = 0xb5;
+    /// Rellena un rectángulo en el framebuffer (sin presentar):
+    /// data[0]=x, data[2]=y, data[3]=w, data[4]=h, data[5]=0xRRGGBB.
+    pub const GPU_RECT: u32 = 0xb6;
+    pub const GPU_RECT_R: u32 = 0xb7;
+    /// Presenta el framebuffer en pantalla (transfer + flush).
+    pub const GPU_FLUSH: u32 = 0xb8;
+    pub const GPU_FLUSH_R: u32 = 0xb9;
 
     // --- El directorio de grains (cap. 31) ----------------------------------
     /// ¿En qué silo vive este nombre? bytes=nombre, data[0]=pista (0 =
