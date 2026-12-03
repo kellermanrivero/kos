@@ -76,7 +76,7 @@ gdb: build initramfs
 
 # Tests de módulos puros (parsers, allocators) en el host
 test:
-	cargo test -p kernel --lib --target $(shell rustc -vV | sed -n 's/host: //p')
+	cargo test -p kernel --lib -p kos-fmt --target $(shell rustc -vV | sed -n 's/host: //p')
 
 clippy:
 	cargo clippy --target $(TARGET) -p kernel
