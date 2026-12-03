@@ -31,5 +31,6 @@
 - [rm y mkdir: nacer y morir en el árbol](cap26-rm-y-mkdir.md)
 - [Retransmisión: TCP se hace adulto](cap27-retransmision.md)
 - [Buzones por actor: el silo completa su tesis](cap28-buzones-por-actor.md)
+- [La tabla de montajes: un mount de verdad](cap29-montajes.md)
 
 [Epílogo](epilogo.md)

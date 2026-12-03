@@ -44,8 +44,15 @@ fn lines() -> &'static mut [CLine; NCACHE] {
 }
 
 /// Mueve 1 KB entre el disco y un buffer local, por grant (cap. 15).
+/// El slot de NUESTRO driver de disco (x0 del arranque; cap. 29).
+static mut BLK_ID: u32 = agents::BLK;
+
+fn blk_id() -> u32 {
+    unsafe { core::ptr::addr_of!(BLK_ID).read() }
+}
+
 fn blk_io(buf: &[u8; BS as usize], blk: u64, write: bool) -> bool {
-    let gid = user::grant(agents::BLK, buf.as_ptr() as u64, BS, !write);
+    let gid = user::grant(blk_id(), buf.as_ptr() as u64, BS, !write);
     if gid < 0 {
         return false;
     }
@@ -55,7 +62,7 @@ fn blk_io(buf: &[u8; BS as usize], blk: u64, write: bool) -> bool {
     m.data[2] = gid as u64;
     m.data[3] = 0;
     let mut r = Message::new(0);
-    let ok = user::call(agents::BLK, &m, &mut r) >= 0 && (r.data[0] as i64) > 0;
+    let ok = user::call(blk_id(), &m, &mut r) >= 0 && (r.data[0] as i64) > 0;
     user::grant_revoke(gid as u32);
     ok
 }
@@ -762,7 +769,10 @@ fn disk_read_at(fs: &Fs, inode: &[u8; 128], off: u64, out: &mut [u8]) -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
+pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
+    if blk_slot != 0 {
+        unsafe { core::ptr::addr_of_mut!(BLK_ID).write(blk_slot as u32) };
+    }
     let fs = loop {
         match Fs::mount() {
             Some(fs) => break fs,

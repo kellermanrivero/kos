@@ -5,6 +5,7 @@ KERNEL   := target/$(TARGET)/$(PROFILE)/kernel
 IMAGE    := target/$(TARGET)/$(PROFILE)/kos.img
 INITRAMFS:= target/initramfs.cpio
 DISK     := target/disk.img
+DISK2    := target/disk2.img
 MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)
 OBJCOPY  := aarch64-none-elf-objcopy
 AGENTS   := pea vfs tty ramfs blk ext2 silo net
@@ -38,7 +39,7 @@ initramfs: agents userland
 # El disco: un ext2 de verdad, poblado sin montar nada (mke2fs -d).
 # Desde el cap. 21 el disco PERSISTE entre arranques (ya escribimos en
 # él): solo se regenera si no existe. `make redisk` lo rehace de cero.
-disk: $(DISK)
+disk: $(DISK) $(DISK2)
 
 $(DISK):
 	rm -rf target/diskroot
@@ -50,14 +51,23 @@ $(DISK):
 	touch target/diskroot/silo.store
 	$(MKE2FS) -q -F -b 1024 -t ext2 -d target/diskroot -I 128 $(DISK) 1m
 
+$(DISK2):
+	rm -rf target/disk2root
+	mkdir -p target/disk2root/datos
+	printf 'Soy el SEGUNDO disco: mismo driver, mismo ext2, otros slots.\n' > target/disk2root/README2
+	printf 'la tabla de montajes me encontro\n' > target/disk2root/datos/nota.txt
+	$(MKE2FS) -q -F -b 1024 -t ext2 -d target/disk2root -I 128 $(DISK2) 1m
+
 redisk:
-	rm -f $(DISK)
+	rm -f $(DISK) $(DISK2)
 	$(MAKE) disk
 
 run: build initramfs disk
 	scripts/run-qemu.sh $(IMAGE) -initrd $(INITRAMFS) \
 	  -drive if=none,file=$(DISK),format=raw,id=hd0 \
 	  -device virtio-blk-device,drive=hd0 \
+	  -drive if=none,file=$(DISK2),format=raw,id=hd1 \
+	  -device virtio-blk-device,drive=hd1 \
 	  -netdev user,id=n0 -device virtio-net-device,netdev=n0
 
 # Espera a gdb/lldb en :1234 (usar `aarch64-none-elf-gdb $(KERNEL)` + target remote :1234)

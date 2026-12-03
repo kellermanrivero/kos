@@ -236,12 +236,12 @@ struct Of {
     pos: u64,
     /// Cuántos fd (de cualquier proceso) apuntan aquí.
     refs: u32,
-    /// ¿ya emitimos la entrada sintética "disk" en el readdir de la raíz?
-    disk_emitted: bool,
+    /// Bitmask de montajes ya emitidos en el readdir de la raíz.
+    emitted: u8,
 }
 
 const MAX_OF: usize = 64;
-const OF_FREE: Of = Of { node: Node::Free, pos: 0, refs: 0, disk_emitted: false };
+const OF_FREE: Of = Of { node: Node::Free, pos: 0, refs: 0, emitted: 0 };
 static mut OFS: [Of; MAX_OF] = [OF_FREE; MAX_OF];
 
 fn ofs() -> &'static mut [Of; MAX_OF] {
@@ -251,7 +251,7 @@ fn ofs() -> &'static mut [Of; MAX_OF] {
 
 fn of_alloc(node: Node) -> Option<usize> {
     let slot = ofs().iter().position(|o| o.node == Node::Free)?;
-    ofs()[slot] = Of { node, pos: 0, refs: 1, disk_emitted: false };
+    ofs()[slot] = Of { node, pos: 0, refs: 1, emitted: 0 };
     Some(slot)
 }
 
@@ -420,15 +420,70 @@ fn fs_call(fs: u32, msg: &Message) -> Option<Message> {
     (user::call(fs, msg, &mut reply) >= 0).then_some(reply)
 }
 
+// ------------------------------------ la tabla de montajes (cap. 29) ----
+//
+// El enrutado deja de estar cableado: una tabla de (prefijo → agente FS),
+// listable, ampliable (MOUNT_ADD) y desmontable (UMOUNT) en caliente.
+// La raíz sigue siendo el ramfs; todo lo demás es política de datos.
+
+const NMOUNTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Mnt {
+    prefix: [u8; 12],
+    plen: usize,
+    fs: u32,
+    used: bool,
+    /// ¿El agente contesta? (se sondea una vez, perezosamente)
+    alive: Option<bool>,
+}
+
+const MNT_NONE: Mnt = Mnt { prefix: [0; 12], plen: 0, fs: 0, used: false, alive: None };
+
+static mut MOUNTS: [Mnt; NMOUNTS] = {
+    let mut m = [MNT_NONE; NMOUNTS];
+    m[0] = Mnt { prefix: [b'd', b'i', b's', b'k', 0, 0, 0, 0, 0, 0, 0, 0], plen: 4, fs: agents::EXT2, used: true, alive: None };
+    m[1] = Mnt { prefix: [b'd', b'i', b's', b'k', b'2', 0, 0, 0, 0, 0, 0, 0], plen: 5, fs: agents::EXT2B, used: true, alive: None };
+    m
+};
+
+fn mounts() -> &'static mut [Mnt; NMOUNTS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(MOUNTS) }
+}
+
 /// ¿A qué FS pertenece esta ruta? Devuelve (agente, ruta interna).
 fn route(path: &[u8]) -> (u32, &[u8]) {
-    if path == b"disk" {
-        return (agents::EXT2, b"");
-    }
-    if let Some(rest) = path.strip_prefix(b"disk/") {
-        return (agents::EXT2, rest);
+    for m in mounts().iter() {
+        if !m.used {
+            continue;
+        }
+        let p = &m.prefix[..m.plen];
+        if path == p {
+            return (m.fs, b"");
+        }
+        if path.len() > m.plen && &path[..m.plen] == p && path[m.plen] == b'/' {
+            return (m.fs, &path[m.plen + 1..]);
+        }
     }
     (agents::RAMFS, path)
+}
+
+/// ¿Está vivo el FS del montaje `i`? (LOOKUP de su raíz, una sola vez)
+fn mount_alive(i: usize) -> bool {
+    let (fs, cached) = {
+        let m = &mounts()[i];
+        (m.fs, m.alive)
+    };
+    match cached {
+        Some(v) => v,
+        None => {
+            let mut probe = Message::new(tag::LOOKUP);
+            probe.put_bytes(b"");
+            let v = fs_call(fs, &probe).is_some();
+            mounts()[i].alive = Some(v);
+            v
+        }
+    }
 }
 
 fn do_open(from: u32, msg: &Message) -> i64 {
@@ -504,20 +559,6 @@ fn do_pipe(from: u32, reply: &mut Message) -> i64 {
     p.writers = 1;
     reply.data[1] = wfd as u64;
     rfd as i64
-}
-
-/// ¿Hay disco? Se pregunta una vez (LOOKUP de la raíz al ext2) y se
-/// recuerda: si el agente no existe, el send falla al instante.
-fn disk_present() -> bool {
-    static mut PRESENT: Option<bool> = None;
-    unsafe {
-        let p = &mut *core::ptr::addr_of_mut!(PRESENT);
-        *p.get_or_insert_with(|| {
-            let mut probe = Message::new(tag::LOOKUP);
-            probe.put_bytes(b"");
-            fs_call(agents::EXT2, &probe).is_some()
-        })
-    }
 }
 
 // ------------------------------------------------------- el bucle -------
@@ -968,16 +1009,28 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                             if r.data[1] > 0 {
                                 ofs()[i].pos += 1;
                                 reply.data = r.data;
-                            } else if fs == agents::RAMFS
-                                && id == RAMFS_ROOT
-                                && !ofs()[i].disk_emitted
-                                && disk_present()
-                            {
-                                // El montaje sintético: "/disk" aparece al
-                                // final del listado de la raíz.
-                                ofs()[i].disk_emitted = true;
-                                reply.put_bytes(b"disk");
-                                reply.data[0] = 4; // DT_DIR
+                            } else if fs == agents::RAMFS && id == RAMFS_ROOT {
+                                // Los montajes: cada prefijo vivo aparece
+                                // al final del listado de la raíz.
+                                let mut served = false;
+                                for mi in 0..NMOUNTS {
+                                    let bit = 1u8 << mi;
+                                    let usable = mounts()[mi].used
+                                        && ofs()[i].emitted & bit == 0;
+                                    if usable && mount_alive(mi) {
+                                        ofs()[i].emitted |= bit;
+                                        let m = mounts()[mi];
+                                        reply.put_bytes(&m.prefix[..m.plen]);
+                                        reply.data[0] = 4; // DT_DIR
+                                        served = true;
+                                        break;
+                                    } else if usable {
+                                        ofs()[i].emitted |= bit; // muerto: saltar
+                                    }
+                                }
+                                if !served {
+                                    reply.data = r.data;
+                                }
                             } else {
                                 reply.data = r.data;
                             }
@@ -1014,6 +1067,69 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     }
                     Res::Console => -29,
                     Res::Bad => EBADF,
+                }) as u64;
+            }
+
+            // ---- la tabla de montajes (cap. 29) --------------------------
+            tag::MOUNTS => {
+                reply.tag = tag::MOUNTS_R;
+                let n = msg.data[0] as usize;
+                let found = mounts()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.used)
+                    .nth(n)
+                    .map(|(i, m)| (i, *m));
+                match found {
+                    Some((mi, m)) => {
+                        reply.put_bytes(&m.prefix[..m.plen]);
+                        // ¡data[1] es la longitud del payload! El flag va
+                        // empaquetado en data[0] (la trampa de siempre).
+                        reply.data[0] =
+                            m.fs as u64 | ((mount_alive(mi) as u64) << 32);
+                    }
+                    None => reply.put_bytes(&[]),
+                }
+            }
+
+            tag::MOUNT_ADD => {
+                reply.tag = tag::MOUNT_ADD_R;
+                let mut p = [0u8; 32];
+                let len = msg.get_bytes(&mut p);
+                let fs = msg.data[0] as u32;
+                reply.data[0] = (if len == 0 || len > 12 || p[..len].contains(&b'/') {
+                    -22i64 // EINVAL
+                } else if mounts().iter().any(|m| m.used && &m.prefix[..m.plen] == &p[..len]) {
+                    -17 // EEXIST
+                } else {
+                    match mounts().iter().position(|m| !m.used) {
+                        Some(slot) => {
+                            let mut m = MNT_NONE;
+                            m.prefix[..len].copy_from_slice(&p[..len]);
+                            m.plen = len;
+                            m.fs = fs;
+                            m.used = true;
+                            mounts()[slot] = m;
+                            0
+                        }
+                        None => -28, // ENOSPC: tabla llena
+                    }
+                }) as u64;
+            }
+
+            tag::UMOUNT => {
+                reply.tag = tag::UMOUNT_R;
+                let mut p = [0u8; 32];
+                let len = msg.get_bytes(&mut p);
+                reply.data[0] = (match mounts()
+                    .iter()
+                    .position(|m| m.used && &m.prefix[..m.plen] == &p[..len])
+                {
+                    Some(i) => {
+                        mounts()[i] = MNT_NONE;
+                        0i64 // los fd ya abiertos siguen vivos: honesto
+                    }
+                    None => -22,
                 }) as u64;
             }
 

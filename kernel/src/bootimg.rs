@@ -31,13 +31,39 @@ const MANIFEST: &[(&str, usize)] = &[
 /// Busca un dispositivo virtio concreto (2=blk, 1=net) entre los slots
 /// virtio-mmio del DTB.
 pub fn probe_virtio(hw: &kernel::hw::Hardware, device_id: u32) -> Option<(u64, u32)> {
+    probe_virtio_nth(hw, device_id, 0)
+}
+
+/// Cuenta cuántos dispositivos virtio de este tipo hay.
+pub fn count_virtio(hw: &kernel::hw::Hardware, device_id: u32) -> usize {
+    let mut n = 0;
+    while probe_virtio_nth(hw, device_id, n).is_some() {
+        n += 1;
+    }
+    n
+}
+
+/// Como probe_virtio, pero la `nth` aparición (0, 1...): con dos discos
+/// virtio-blk (cap. 29) ya no basta con "el primero que aparezca".
+/// OJO (cicatriz del cap. 29): QEMU puebla los slots virtio-mmio en
+/// orden INVERSO a la línea de comandos — el disco hd0 es el ÚLTIMO
+/// slot, no el primero. Cuenta desde el final para mapear hdN.
+pub fn probe_virtio_nth(
+    hw: &kernel::hw::Hardware,
+    device_id: u32,
+    nth: usize,
+) -> Option<(u64, u32)> {
+    let mut seen = 0usize;
     for slot in hw.virtio_slots() {
         let base = pa_to_va(slot.base);
         // SAFETY: región MMIO anunciada por el DTB, mapeada como Device.
         let magic = unsafe { core::ptr::read_volatile(base as *const u32) };
         let device = unsafe { core::ptr::read_volatile((base + 8) as *const u32) };
         if magic == 0x7472_6976 && device == device_id {
-            return Some((slot.base, slot.irq));
+            if seen == nth {
+                return Some((slot.base, slot.irq));
+            }
+            seen += 1;
         }
     }
     None
@@ -129,6 +155,7 @@ pub fn load_boot_agents(
     uart_pa: u64,
     initrd_pa: u64,
     blk: Option<(u64, u32)>,
+    blk2: Option<(u64, u32)>,
     net: Option<(u64, u32)>,
 ) {
     for &(path, slot) in MANIFEST {
@@ -162,6 +189,10 @@ pub fn load_boot_agents(
             x0 = base;
             x1 = irq as u64;
         }
+        if slot == kos_abi::agents::EXT2 as usize {
+            // Desde el cap. 29 el ext2 es parametrizable: x0 = su driver.
+            x0 = kos_abi::agents::BLK as u64;
+        }
         if slot == kos_abi::agents::RAMFS as usize {
             // Mapear el cpio (solo lectura) en su dominio, sin copiarlo.
             let base = initrd_pa & !(PAGE_SIZE - 1);
@@ -176,6 +207,23 @@ pub fn load_boot_agents(
         }
         task::spawn_at(slot, asp, entry_va, STACK_TOP, x0, x1, 0, true);
         println!("[kernel] agente {} cargado de {} ({} bytes)", slot, path, entry.data.len());
+    }
+
+    // El segundo disco (cap. 29): los MISMOS binarios, otra instancia.
+    // Esa es la gracia del modelo: un driver es un agente, y un agente
+    // se instancia las veces que haga falta.
+    if let Some((base, irq)) = blk2 {
+        let pairs = [
+            ("boot/blk", kos_abi::agents::BLK2 as usize, base, irq as u64),
+            ("boot/ext2", kos_abi::agents::EXT2B as usize, kos_abi::agents::BLK2 as u64, 0),
+        ];
+        for (path, slot, x0, x1) in pairs {
+            let Some(entry) = cpio::find(initrd, path) else { continue };
+            let (asp, entry_va, _) =
+                build_image(entry.data).unwrap_or_else(|| panic!("{path}: ELF inválido"));
+            task::spawn_at(slot, asp, entry_va, STACK_TOP, x0, x1, 0, true);
+            println!("[kernel] agente {} cargado de {} (segundo disco)", slot, path);
+        }
     }
 }
 

@@ -169,12 +169,19 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
     task::init_idle();
     match bootimg::initrd_slice(hw.initrd) {
         Some(initrd) => {
-            let blk = bootimg::probe_virtio(&hw, 2);
+            // QEMU asigna los slots en orden inverso a la línea de
+            // comandos: hd0 es el último blk del DTB (cicatriz cap. 29).
+            let nblk = bootimg::count_virtio(&hw, 2);
+            let blk = if nblk >= 1 { bootimg::probe_virtio_nth(&hw, 2, nblk - 1) } else { None };
             match blk {
                 Some((base, irq)) => {
                     println!("[kernel] disco virtio-blk en {:#x} (irq {})", base, irq)
                 }
                 None => println!("[kernel] sin disco virtio-blk"),
+            }
+            let blk2 = if nblk >= 2 { bootimg::probe_virtio_nth(&hw, 2, nblk - 2) } else { None };
+            if blk2.is_some() {
+                println!("[kernel] segundo disco virtio-blk detectado");
             }
             let net = bootimg::probe_virtio(&hw, 1);
             match net {
@@ -183,7 +190,7 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
                 }
                 None => println!("[kernel] sin red virtio-net"),
             }
-            bootimg::load_boot_agents(initrd, hw.uart_base, hw.initrd.unwrap().0, blk, net);
+            bootimg::load_boot_agents(initrd, hw.uart_base, hw.initrd.unwrap().0, blk, blk2, net);
             match bootimg::spawn_posix(initrd, "bin/init", &["/bin/init"]) {
                 Some(id) => println!("[kernel] /bin/init cargado como agente {}", id),
                 None => println!("[kernel] (sin bin/init en el initramfs)"),

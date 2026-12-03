@@ -112,6 +112,8 @@ pub mod agents {
     pub const EXT2: u32 = 6; // sistema de archivos del disco
     pub const SILO: u32 = 7; // runtime de agentes ligeros
     pub const NET: u32 = 8; // driver de red virtio-net + UDP/IP mínimo
+    pub const BLK2: u32 = 9; // el MISMO binario blk, segundo disco (cap. 29)
+    pub const EXT2B: u32 = 10; // el MISMO binario ext2, sobre el blk2
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -175,6 +177,17 @@ pub mod tag {
     /// 2 END). → SEEK_R: data[0]=posición nueva o -errno.
     pub const SEEK: u32 = 0x7a;
     pub const SEEK_R: u32 = 0x7b;
+
+    // --- La tabla de montajes (cap. 29) -------------------------------------
+    /// Censo: data[0]=n → prefijo inline, data[0]=agente FS, data[1]=vivo.
+    pub const MOUNTS: u32 = 0xa2;
+    pub const MOUNTS_R: u32 = 0xa3;
+    /// Montar: bytes=prefijo (sin barras), data[0]=agente FS. → 0/-errno.
+    pub const MOUNT_ADD: u32 = 0xa4;
+    pub const MOUNT_ADD_R: u32 = 0xa5;
+    /// Desmontar: bytes=prefijo. → 0/-errno.
+    pub const UMOUNT: u32 = 0xa6;
+    pub const UMOUNT_R: u32 = 0xa7;
 
     // --- unlink / mkdir (cap. 26) ------------------------------------------
     /// bytes = ruta (el VFS resuelve el cwd y enruta al FS).
