@@ -13,6 +13,7 @@ pub mod aspace;
 pub mod bootimg;
 pub mod cpu;
 pub mod gic;
+pub mod grant;
 pub mod heap;
 pub mod ipc;
 pub mod signal;

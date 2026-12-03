@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::mm::{pa_to_va, PAGE_SIZE};
 
 pub const MAX_AGENTS: usize = 64;
+pub use crate::grant::MAX_GRANTS as MAX_GRANTS_PER;
 const KSTACK_PAGES: usize = 4; // 16 KB de pila de kernel por agente
 
 /// Identidad estable de un agente (índice en la tabla, generación aparte).
@@ -68,6 +69,8 @@ pub struct Agent {
     /// 0 = acción por defecto, 1 = ignorar, otro valor = dirección EL0.
     pub sig_pending: u64,
     pub sig_handlers: Box<[u64; 64]>,
+    /// Grants vigentes (cap. 15): permisos de copia sobre mi memoria.
+    pub grants: [Option<crate::grant::Grant>; MAX_GRANTS_PER],
     /// VA (kernel) de la base de la pila de kernel, para liberarla un día.
     kstack_pa: u64,
 }
@@ -141,6 +144,7 @@ pub fn init_idle() {
         tpidr: 0,
         sig_pending: 0,
         sig_handlers: Box::new([0; 64]),
+        grants: [None; MAX_GRANTS_PER],
         kstack_pa: 0,
     }));
 }
@@ -207,6 +211,7 @@ pub fn spawn_at(
         tpidr: 0,
         sig_pending: 0,
         sig_handlers: Box::new([0; 64]),
+        grants: [None; MAX_GRANTS_PER],
         kstack_pa,
     }));
     slot
@@ -273,6 +278,9 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
             let table = agents();
             Box::new(*table[current_id()].as_ref().unwrap().sig_handlers)
         },
+        // Los grants son transitorios (viven dentro de una syscall):
+        // el hijo no hereda ninguno.
+        grants: [None; MAX_GRANTS_PER],
         kstack_pa,
     }));
     slot
@@ -298,6 +306,7 @@ pub fn exec_current(
         // acción por defecto y nada pendiente (POSIX manda).
         a.sig_pending = 0;
         *a.sig_handlers = [0; 64];
+        a.grants = [None; MAX_GRANTS_PER];
         // TTBR0 apunta aún a las tablas viejas (¡ya liberadas!): cargar
         // las nuevas y purgar lo que el TLB recuerde de este ASID.
         let asid = (cur as u64) & 0xff;

@@ -158,6 +158,24 @@ impl AddrSpace {
         true
     }
 
+    /// Como `write`, pero VERIFICADA: devuelve false si algún trozo del
+    /// rango no está mapeado, sin tocar nada raro. Para los grants del
+    /// cap. 15, donde el rango lo eligió otro agente y no es de fiar.
+    pub fn try_write(&mut self, va: u64, data: &[u8]) -> bool {
+        // Primera pasada: ¿está todo el rango mapeado?
+        let mut v = va & !(PAGE_SIZE - 1);
+        let end = va + data.len() as u64;
+        while v < end {
+            let entry = unsafe { self.walk(v).read() };
+            if entry & PTE_VALID == 0 {
+                return false;
+            }
+            v += PAGE_SIZE;
+        }
+        self.write(va, data);
+        true
+    }
+
     /// Copia `data` en el espacio del agente, en la VA dada (ya mapeada).
     /// Recorre las tablas para encontrar cada marco físico de destino.
     ///

@@ -32,6 +32,7 @@ initramfs: agents userland
 	for a in $(AGENTS); do cp target/$(TARGET)/$(PROFILE)/$$a target/initramfs/boot/; done
 	cp userland/build/* target/initramfs/bin/
 	printf 'Bienvenido a K OS: un microkernel de agentes.\n' > target/initramfs/etc/motd
+	python3 -c "import sys; sys.stdout.write('K OS: control por mensajes, datos por grants.\n' * 4500)" > target/initramfs/etc/grande.txt
 	python3 scripts/mkinitramfs.py $(INITRAMFS) target/initramfs
 
 # El disco: un ext2 de verdad, poblado sin montar nada (mke2fs -d).
@@ -40,6 +41,7 @@ disk:
 	mkdir -p target/diskroot/docs
 	printf 'Hola desde un disco virtio-blk con ext2.\nCada byte de este archivo viajo: shell -> VFS -> ext2 -> blk -> virtqueue -> QEMU.\n' > target/diskroot/README
 	printf 'K OS: microkernel de agentes.\n' > target/diskroot/docs/nota.txt
+	python3 -c "import sys; sys.stdout.write('sectores que viajan por una cadena de grants\n' * 4500)" > target/diskroot/grande.txt
 	$(MKE2FS) -q -F -b 1024 -t ext2 -d target/diskroot -I 128 $(DISK) 1m
 
 run: build initramfs disk

@@ -110,6 +110,16 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
             task::exit_current();
         }
         SYS_SET_TID_ADDRESS => task::current_id() as i64,
+        113 => {
+            // clock_gettime: el contador del timer dividido con cuidado.
+            let cnt = crate::cpu::read_sysreg!(cntpct_el0);
+            let frq = crate::cpu::read_sysreg!(cntfrq_el0).max(1);
+            let mut ts = [0u8; 16];
+            ts[..8].copy_from_slice(&(cnt / frq).to_le_bytes());
+            ts[8..].copy_from_slice(&((cnt % frq) * 1_000_000_000 / frq).to_le_bytes());
+            copy_to_user(a1, &ts);
+            0
+        }
         SYS_IOCTL => 0, // "sí, soy una terminal" — suficiente para stdio
         SYS_FCNTL => 0, // F_SETFD y compañía: asentimos
         129 | 130 => crate::signal::sys_kill(a0, a1), // kill / tkill
@@ -161,10 +171,50 @@ fn copy_from_user(va: u64, buf: &mut [u8]) -> bool {
     asp.read(va, buf)
 }
 
-/// write(fd, buf, len) → mensajes WRITE al VFS, en trozos de 32 bytes.
+/// Umbral del camino "grande": por debajo, el confeti de 32 bytes está
+/// bien; por encima, compensa montar un grant (cap. 15).
+const BIG: usize = 256;
+
+/// Intenta un write grande vía grant. Devuelve Some(bytes o error fatal)
+/// o None si hay que caer al camino pequeño (p. ej. la consola).
+fn try_write_big(fd: u64, buf: u64, len: usize) -> Option<i64> {
+    let cur = task::current_id();
+    let gid = crate::grant::kgrant(cur, agents::VFS, buf, len as u64, false);
+    if gid < 0 {
+        return None;
+    }
+    let mut msg = Message::new(tag::WRITE_BIG);
+    msg.data[0] = fd;
+    msg.data[1] = len as u64;
+    msg.data[2] = gid as u64;
+    let r = vfs_rpc(msg);
+    crate::grant::krevoke(cur, gid as usize);
+    match r.data[0] as i64 {
+        ENOSYS => None, // este fd no habla "grande" (la consola)
+        n => Some(n),
+    }
+}
+
+/// write(fd, buf, len) → mensajes WRITE al VFS, en trozos de 32 bytes —
+/// o, desde el cap. 15, por grant cuando el tramo es grande.
 fn sys_write(fd: u64, buf: u64, len: usize) -> i64 {
     let mut written = 0usize;
+    let mut small_only = false; // la consola dijo "no": no insistir
     while written < len {
+        if !small_only && len - written >= BIG {
+            match try_write_big(fd, buf + written as u64, len - written) {
+                Some(n) if n > 0 => {
+                    written += n as usize;
+                    continue;
+                }
+                // Tubería llena: un trozo pequeño (que aparca hasta que
+                // haya sitio) y volvemos a intentar en grande.
+                Some(-11) => {}
+                Some(e) if e < 0 => return e,
+                Some(_) => break,
+                None => small_only = true, // al camino pequeño
+            }
+        }
         let chunk_len = (len - written).min(32);
         let mut chunk = [0u8; 32];
         if !copy_from_user(buf + written as u64, &mut chunk[..chunk_len]) {
@@ -267,11 +317,49 @@ fn sys_close(fd: u64) -> i64 {
     vfs_rpc(msg).data[0] as i64
 }
 
+/// Intenta un read grande vía grant. None = camino pequeño.
+fn try_read_big(fd: u64, buf: u64, len: usize) -> Option<i64> {
+    let cur = task::current_id();
+    let gid = crate::grant::kgrant(cur, agents::VFS, buf, len as u64, true);
+    if gid < 0 {
+        return None;
+    }
+    let mut msg = Message::new(tag::READ_BIG);
+    msg.data[0] = fd;
+    msg.data[1] = len as u64;
+    msg.data[2] = gid as u64;
+    let r = vfs_rpc(msg);
+    crate::grant::krevoke(cur, gid as usize);
+    match r.data[0] as i64 {
+        ENOSYS | -11 => None, // consola, o tubería aún vacía: a aparcar
+        n => Some(n),
+    }
+}
+
 /// read(fd, buf, count): en trozos de 32 bytes. Para la consola (fd 0)
-/// vuelve con el primer trozo — semántica de terminal.
+/// vuelve con el primer trozo — semántica de terminal. Los tramos
+/// grandes van por grant (cap. 15) cuando el fd sabe servirlos.
 fn sys_read(fd: u64, buf: u64, count: usize) -> i64 {
     let mut total = 0usize;
+    let mut small_only = false;
     while total < count {
+        let remaining = count - total;
+        if !small_only && remaining >= BIG {
+            match try_read_big(fd, buf + total as u64, remaining) {
+                Some(n) if n > 0 => {
+                    total += n as usize;
+                    if (n as usize) < remaining {
+                        // Trozo corto: un archivo diría EOF; una tubería,
+                        // "esto es lo que había". En ambos casos, entregar.
+                        break;
+                    }
+                    continue;
+                }
+                Some(0) => break, // EOF
+                Some(e) => return e,
+                None => small_only = true,
+            }
+        }
         let want = (count - total).min(32) as u64;
         let mut msg = Message::new(tag::READ);
         msg.data[0] = fd;

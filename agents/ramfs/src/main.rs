@@ -107,6 +107,25 @@ pub extern "C" fn umain(initrd_va: u64, initrd_len: u64) -> ! {
                     None => reply.data[0] = (-9i64) as u64,
                 }
             }
+            // El camino grande (cap. 15): del initramfs mapeado DIRECTO al
+            // buffer del proceso, vía el grant que el VFS nos reexportó.
+            // Cero copias intermedias: gcopy desde nuestra propia ventana.
+            tag::FREAD_BIG => {
+                let (id, off, max) =
+                    (msg.data[0] as usize, msg.data[1] as usize, msg.data[2] as usize);
+                let gid = msg.data[3] as u32;
+                reply.tag = tag::FREAD_BIG_R;
+                reply.data[0] = (match nth(id) {
+                    Some(e) if off < e.data.len() => {
+                        let n = (e.data.len() - off).min(max);
+                        let src = e.data[off..off + n].as_ptr() as u64;
+                        let r = user::gcopy(from, gid, 0, src, n as u64, true);
+                        if r < 0 { r } else { n as i64 }
+                    }
+                    Some(_) => 0, // EOF
+                    None => -9,
+                }) as u64;
+            }
             tag::FREADDIR => {
                 let (id, n) = (msg.data[0] as usize, msg.data[1] as usize);
                 reply.tag = tag::FREADDIR_R;

@@ -139,6 +139,55 @@ impl Fs {
         done
     }
 
+    /// El read grande: reexporta el grant (del VFS) al blk y le pide los
+    /// tramos de disco de cada bloque del archivo. Los agujeros se
+    /// rellenan con ceros desde un buffer local. Devuelve bytes o -errno.
+    fn read_big(&self, inode: &[u8; 128], off: u64, max: u64, gowner: u32, gid: u32) -> i64 {
+        let size = u32le(inode, 4) as u64;
+        if off >= size {
+            return 0; // EOF
+        }
+        let want = max.min(size - off);
+        let bid = user::grant_forward(gowner, gid, agents::BLK, 0, want);
+        if bid < 0 {
+            return bid;
+        }
+        let mut done = 0u64;
+        while done < want {
+            let pos = off + done;
+            let (bn, in_blk) = (pos / BS, pos % BS);
+            let chunk = (BS - in_blk).min(want - done);
+            let ok = match self.file_block(inode, bn) {
+                Some(b) => {
+                    let mut m = Message::new(tag::BLK_READ_BIG);
+                    m.data[0] = b * BS + in_blk;
+                    m.data[1] = chunk;
+                    m.data[2] = bid as u64;
+                    m.data[3] = done; // offset dentro del grant
+                    let mut r = Message::new(0);
+                    user::call(agents::BLK, &m, &mut r) >= 0
+                        && r.tag == tag::BLK_READ_BIG_R
+                        && (r.data[0] as i64) > 0
+                }
+                None => {
+                    // Agujero: ceros al grant desde un buffer local.
+                    let zeros = [0u8; 1024];
+                    user::gcopy(gowner, gid, done, zeros.as_ptr() as u64, chunk, true) >= 0
+                }
+            };
+            if !ok {
+                break;
+            }
+            done += chunk;
+        }
+        user::grant_revoke(bid as u32);
+        if done == 0 {
+            -5 // -EIO: ni un byte
+        } else {
+            done as i64
+        }
+    }
+
     /// Entrada n.º `n` del directorio `inode` (saltando . y ..).
     fn dirent(&self, inode: &[u8; 128], n: u64) -> Option<([u8; 32], usize, bool, u64)> {
         let size = u32le(inode, 4) as u64;
@@ -255,6 +304,18 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     }
                     None => reply.data[0] = (-5i64) as u64,
                 }
+            }
+            // El camino grande (cap. 15): reexportamos el grant del VFS al
+            // driver de disco, bloque a bloque — los sectores aterrizan en
+            // el buffer del proceso original SIN pasar por aquí.
+            tag::FREAD_BIG => {
+                let (ino, off, max) = (msg.data[0], msg.data[1], msg.data[2]);
+                let gid = msg.data[3] as u32;
+                reply.tag = tag::FREAD_BIG_R;
+                reply.data[0] = (match fs.inode(ino) {
+                    Some(inode) => fs.read_big(&inode, off, max, from, gid),
+                    None => -5i64,
+                }) as u64;
             }
             tag::FREADDIR => {
                 let (ino, n) = (msg.data[0], msg.data[1]);

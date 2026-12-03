@@ -68,6 +68,19 @@ pub mod sys {
     /// sig_post(slot, señal): encender una señal POSIX en otro agente.
     /// Solo privilegiados — lo usa el PEA para repartir el Ctrl-C.
     pub const SIG_POST: u64 = 0x1040;
+    /// grant(peer, va, len, flags bit0=W) → id: "peer puede copiar de/a
+    /// este rango de mi memoria". El control viaja en mensajes; los
+    /// datos, por aquí (cap. 15).
+    pub const GRANT: u64 = 0x1050;
+    /// grant_revoke(id).
+    pub const GRANT_REVOKE: u64 = 0x1051;
+    /// grant_forward(owner, id, nuevo_peer, off, len) → mi id: reexportar
+    /// (acotada) una ventana sobre un grant recibido, al siguiente
+    /// eslabón de la cadena de servicio.
+    pub const GRANT_FORWARD: u64 = 0x1052;
+    /// gcopy(owner, id, off, va_local, len, flags bit0=escribir en el
+    /// grant) → bytes copiados. El kernel verifica la cadena entera.
+    pub const G_COPY: u64 = 0x1053;
     /// putc de depuración (se irá cuando exista el agente tty).
     pub const DEBUG_PUTC: u64 = 1000;
     /// exit(code) — número de Linux, compartido con el puente POSIX.
@@ -94,9 +107,10 @@ pub mod agents {
 /// El vocabulario entre agentes. data[] según el tag.
 ///
 /// Convención: los datos en bruto viajan inline, hasta 32 bytes por
-/// mensaje (data[1]=len, data[2..6]=bytes). Para un read() grande el
-/// puente simplemente itera: menos eficiente que una copia entre
-/// dominios, imposible de hacer mal. (El capítulo 10 revisita esto.)
+/// mensaje (data[1]=len, data[2..6]=bytes). Para tramos grandes, desde
+/// el cap. 15 el control viaja en el mensaje y los datos cruzan por un
+/// grant (tags *_BIG): una copia directa entre dominios, autorizada y
+/// verificada por el kernel.
 pub mod tag {
     /// Escribir en un fd. data[0]=fd, data[1]=len (≤32), data[2..6]=bytes.
     pub const WRITE: u32 = 0x10;
@@ -145,6 +159,24 @@ pub mod tag {
     /// Del VFS al tty: el agente data[0] murió — olvida sus READ
     /// pendientes, o un fantasma se comerá la próxima línea tecleada.
     pub const TTY_CANCEL: u32 = 0x71;
+
+    // --- Transferencia masiva con grants (cap. 15) ------------------------
+    /// read() grande: data[0]=fd, data[1]=len, data[2]=grant id (el dueño
+    /// es el remitente). → READ_BIG_R: data[0]=bytes (0=EOF) o -errno
+    /// (-EAGAIN = "usa el camino de 32 bytes").
+    pub const READ_BIG: u32 = 0x80;
+    pub const READ_BIG_R: u32 = 0x81;
+    /// write() grande, mismo contrato (el grant es de solo lectura).
+    pub const WRITE_BIG: u32 = 0x82;
+    pub const WRITE_BIG_R: u32 = 0x83;
+    /// VFS → FS: data[0]=nodo, data[1]=offset, data[2]=len, data[3]=grant
+    /// id reexportado por el VFS. → data[0]=bytes o -errno.
+    pub const FREAD_BIG: u32 = 0x84;
+    pub const FREAD_BIG_R: u32 = 0x85;
+    /// ext2 → blk: data[0]=offset absoluto, data[1]=len, data[2]=grant id
+    /// (reexportado por ext2), data[3]=offset dentro del grant.
+    pub const BLK_READ_BIG: u32 = 0x86;
+    pub const BLK_READ_BIG_R: u32 = 0x87;
 
     // --- Emulación POSIX (el puente ⇄ PEA) --------------------------------
     /// "He tenido un hijo": data[0] = id del hijo. Sin respuesta.

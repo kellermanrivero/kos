@@ -150,6 +150,33 @@ fn syscall(frame: &mut TrapFrame) {
         sys::SIG_POST => {
             frame.x[0] = crate::signal::sys_sig_post(frame.x[0], frame.x[1]) as u64;
         }
+        // Grants (cap. 15): control por mensaje, datos por copia directa.
+        sys::GRANT => {
+            frame.x[0] =
+                crate::grant::sys_grant(frame.x[0], frame.x[1], frame.x[2], frame.x[3]) as u64;
+        }
+        sys::GRANT_REVOKE => {
+            frame.x[0] = crate::grant::sys_revoke(frame.x[0]) as u64;
+        }
+        sys::GRANT_FORWARD => {
+            frame.x[0] = crate::grant::sys_forward(
+                frame.x[0],
+                frame.x[1],
+                frame.x[2],
+                frame.x[3],
+                frame.x[4],
+            ) as u64;
+        }
+        sys::G_COPY => {
+            frame.x[0] = crate::grant::sys_gcopy(
+                frame.x[0],
+                frame.x[1],
+                frame.x[2],
+                frame.x[3],
+                frame.x[4],
+                frame.x[5],
+            ) as u64;
+        }
         sys::IRQ_SUBSCRIBE => {
             frame.x[0] = crate::ipc::sys_irq_subscribe(frame.x[0]) as u64;
         }

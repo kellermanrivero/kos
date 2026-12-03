@@ -28,6 +28,9 @@ const ENFILE: i64 = -23;
 const EMFILE: i64 = -24;
 const EPIPE: i64 = -32;
 const ENAMETOOLONG: i64 = -36;
+const ENOSYS: i64 = -38; // "este fd no habla el protocolo grande"
+const EIO: i64 = -5;
+const EFAULT: i64 = -14;
 
 /// El id que el ramfs usa para su raíz (ver agents/ramfs).
 const RAMFS_ROOT: u64 = 0x7fff_ffff;
@@ -88,8 +91,8 @@ fn pipes() -> &'static mut [Pipe; NPIPES] {
     unsafe { &mut *core::ptr::addr_of_mut!(PIPES) }
 }
 
-fn pipe_pop(p: &mut Pipe, want: usize, out: &mut [u8; 32]) -> usize {
-    let n = want.min(32).min(p.len);
+fn pipe_pop(p: &mut Pipe, want: usize, out: &mut [u8]) -> usize {
+    let n = want.min(out.len()).min(p.len);
     for b in out.iter_mut().take(n) {
         *b = p.buf[p.rd];
         p.rd = (p.rd + 1) % PIPE_BUF;
@@ -132,7 +135,8 @@ fn pump(pi: usize) {
             p.pr_h = (p.pr_h + 1) % NPARK;
             p.pr_n -= 1;
             let mut out = [0u8; 32];
-            let n = pipe_pop(p, r.want as usize, &mut out);
+            let want = r.want as usize;
+            let n = pipe_pop(p, want, &mut out);
             reply_read(r.who, &out[..n]);
             progress = true;
         }
@@ -520,6 +524,90 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     }
                     new as i64
                 })() as u64;
+            }
+
+            // ---- transferencia masiva por grants (cap. 15) ---------------
+            tag::READ_BIG => {
+                reply.tag = tag::READ_BIG_R;
+                let want = msg.data[1];
+                let gid = msg.data[2] as u32;
+                reply.data[0] = (match resolve(from, msg.data[0]) {
+                    Res::Console => ENOSYS, // la consola es línea a línea
+                    Res::Bad => EBADF,
+                    Res::Open(i) => match ofs()[i].node {
+                        Node::Free | Node::PipeW(_) => EBADF,
+                        Node::PipeR(pi) => {
+                            let p = &mut pipes()[pi];
+                            if p.len == 0 {
+                                if p.writers == 0 { 0 } else { EAGAIN }
+                            } else {
+                                let mut tmp = [0u8; PIPE_BUF];
+                                let n = pipe_pop(p, want.min(PIPE_BUF as u64) as usize, &mut tmp);
+                                if user::gcopy(from, gid, 0, tmp.as_ptr() as u64, n as u64, true) < 0 {
+                                    EFAULT
+                                } else {
+                                    pump(pi);
+                                    n as i64
+                                }
+                            }
+                        }
+                        Node::Fs { fs, id, .. } => {
+                            // Reexportar el grant del proceso al FS: el
+                            // siguiente eslabón de la cadena.
+                            let fid = user::grant_forward(from, gid, fs, 0, want);
+                            if fid < 0 {
+                                EAGAIN
+                            } else {
+                                let mut rd = Message::new(tag::FREAD_BIG);
+                                rd.data[0] = id;
+                                rd.data[1] = ofs()[i].pos;
+                                rd.data[2] = want;
+                                rd.data[3] = fid as u64;
+                                let res = match fs_call(fs, &rd) {
+                                    Some(r) if (r.data[0] as i64) >= 0 => {
+                                        ofs()[i].pos += r.data[0];
+                                        r.data[0] as i64
+                                    }
+                                    Some(r) => r.data[0] as i64,
+                                    None => EIO,
+                                };
+                                user::grant_revoke(fid as u32);
+                                res
+                            }
+                        }
+                    },
+                }) as u64;
+            }
+
+            tag::WRITE_BIG => {
+                reply.tag = tag::WRITE_BIG_R;
+                let len = msg.data[1];
+                let gid = msg.data[2] as u32;
+                reply.data[0] = (match resolve(from, msg.data[0]) {
+                    Res::Console => ENOSYS,
+                    Res::Bad => EBADF,
+                    Res::Open(i) => match ofs()[i].node {
+                        Node::PipeW(pi) => {
+                            let p = &mut pipes()[pi];
+                            if p.readers == 0 {
+                                EPIPE
+                            } else if PIPE_BUF - p.len == 0 {
+                                EAGAIN // lleno: que el puente aparque en pequeño
+                            } else {
+                                let n = (len as usize).min(PIPE_BUF - p.len);
+                                let mut tmp = [0u8; PIPE_BUF];
+                                if user::gcopy(from, gid, 0, tmp.as_mut_ptr() as u64, n as u64, false) < 0 {
+                                    EFAULT
+                                } else {
+                                    pipe_push(p, &tmp[..n]);
+                                    pump(pi);
+                                    n as i64
+                                }
+                            }
+                        }
+                        _ => EBADF,
+                    },
+                }) as u64;
             }
 
             tag::OPEN => {

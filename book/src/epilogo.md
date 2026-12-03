@@ -37,10 +37,9 @@ el libro ya pagó quedan tachadas, con su capítulo:
 3. ~~**Señales**~~ — pagada en el **capítulo 14**: handlers con sigpage
    (el vdso de bolsillo), muerte inmediata por defecto, y el Ctrl-C
    repartido por el PEA con genealogía. Queda EINTR como ejercicio.
-4. **Transferencia masiva de datos** — sustituir los trozos de 32 bytes
-   por páginas compartidas otorgadas (grants a la MINIX): el `cat` de un
-   megabyte lo agradecerá. Después, un caché de bloques en ext2, y la
-   escritura.
+4. ~~**Transferencia masiva de datos**~~ — pagada en el **capítulo 15**:
+   grants encadenados a la MINIX, 340× medidos. Quedan de ejercicio el
+   caché de bloques en ext2 y la escritura.
 5. **cwd y `cd`** — un pequeño estado por dueño en el VFS.
 6. **virtio-net** — el driver es primo hermano del blk; encima, UDP.
 7. **SMP** — despertar los otros cores (`sev`), un lock de verdad en el

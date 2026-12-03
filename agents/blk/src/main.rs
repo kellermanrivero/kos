@@ -165,6 +165,33 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
         if from as u32 == FROM_KERNEL && msg.tag == TAG_NOTIFY {
             continue; // IRQ rezagada ya atendida en read_sector
         }
+        // El camino grande (cap. 15): sector a sector del buffer DMA
+        // directo al grant — que, tras la cadena proceso→VFS→ext2→blk,
+        // es el buffer del read() original, a tres dominios de aquí.
+        if msg.tag == tag::BLK_READ_BIG {
+            let (off, len, gid, goff) =
+                (msg.data[0], msg.data[1], msg.data[2] as u32, msg.data[3]);
+            let mut reply = Message::new(tag::BLK_READ_BIG_R);
+            reply.corr = msg.corr;
+            let mut done = 0u64;
+            while done < len {
+                let pos = off + done;
+                let (lba, in_sec) = (pos / SECTOR as u64, pos % SECTOR as u64);
+                let n = (SECTOR as u64 - in_sec).min(len - done);
+                if !blk.read_sector(lba) {
+                    break;
+                }
+                if user::gcopy(from as u32, gid, goff + done, DMA_VA + OFF_DATA + in_sec, n, true)
+                    < 0
+                {
+                    break;
+                }
+                done += n;
+            }
+            reply.data[0] = if done == 0 { (-5i64) as u64 } else { done };
+            user::send(from as u32, &reply);
+            continue;
+        }
         if msg.tag != tag::BLK_READ {
             continue;
         }

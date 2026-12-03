@@ -17,6 +17,24 @@ _start:
 );
 
 #[inline]
+fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") n,
+            inlateout("x0") a => ret,
+            in("x1") b,
+            in("x2") c,
+            in("x3") d,
+            in("x4") e,
+            in("x5") f,
+        );
+    }
+    ret
+}
+
+#[inline]
 fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
     let ret: i64;
     unsafe {
@@ -58,6 +76,26 @@ pub fn reap(slot: u32) -> i64 {
 /// Enciende una señal POSIX en otro agente (privilegiado; para el PEA).
 pub fn sig_post(slot: u32, sig: u32) -> i64 {
     syscall3(crate::sys::SIG_POST, slot as u64, sig as u64, 0)
+}
+
+/// Otorga a `peer` acceso a [va, va+len) de mi memoria. write=puede escribir.
+pub fn grant(peer: u32, va: u64, len: u64, write: bool) -> i64 {
+    syscall6(crate::sys::GRANT, peer as u64, va, len, write as u64, 0, 0)
+}
+
+pub fn grant_revoke(id: u32) -> i64 {
+    syscall3(crate::sys::GRANT_REVOKE, id as u64, 0, 0)
+}
+
+/// Reexporta una ventana [off, off+len) del grant (owner, id) a `peer`.
+pub fn grant_forward(owner: u32, id: u32, peer: u32, off: u64, len: u64) -> i64 {
+    syscall6(crate::sys::GRANT_FORWARD, owner as u64, id as u64, peer as u64, off, len, 0)
+}
+
+/// Copia entre mi memoria y la región del grant (owner, id).
+/// `write_grant`: true = mi memoria → el grant; false = al revés.
+pub fn gcopy(owner: u32, id: u32, goff: u64, local_va: u64, len: u64, write_grant: bool) -> i64 {
+    syscall6(crate::sys::G_COPY, owner as u64, id as u64, goff, local_va, len, write_grant as u64)
 }
 
 pub fn irq_subscribe(irq: u32) -> i64 {
