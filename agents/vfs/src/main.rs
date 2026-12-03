@@ -1,53 +1,315 @@
 //! El agente VFS: la centralita de los archivos.
 //!
-//! Guarda la tabla global de descriptores (quién tiene abierto qué) y
-//! encamina cada operación al agente responsable: ramfs para archivos del
-//! initramfs, tty para la consola. Sin heap: tablas fijas.
+//! Desde el capítulo 13 el modelo es el de UNIX de verdad, en dos pisos:
 //!
-//! Patrón de conversación:
-//!  - Con ramfs habla en RPC bloqueante (ramfs siempre contesta al vuelo).
-//!  - Con el tty, NUNCA se bloquea: reenvía con `corr = solicitante` y
-//!    enruta la respuesta cuando llegue. Una lectura de teclado puede
-//!    tardar minutos y el VFS tiene que seguir sirviendo a los demás.
+//!  - Una tabla GLOBAL de archivos abiertos (`OFS`): nodo + offset +
+//!    contador de referencias. Aquí vive "el archivo abierto".
+//!  - Una tabla de descriptores POR PROCESO (`PROCS`): fd pequeño →
+//!    índice en la global (o el centinela "consola"). Aquí vive "el fd".
+//!
+//! fork hereda la tabla del padre (ambos fd apuntan al MISMO archivo
+//! abierto: comparten offset, como manda POSIX); dup2 apunta dos fd al
+//! mismo sitio; y las tuberías son nodos con un ring buffer donde el VFS
+//! aparca a quien no puede atender aún — el mismo patrón que el tty:
+//! este agente NUNCA se bloquea.
+//!
+//! Con ramfs/ext2 sigue hablando en RPC bloqueante (contestan al vuelo).
 
 #![no_std]
 #![no_main]
 
 use kos_abi::{agents, tag, user, Message, ANY};
 
-const MAX_FDS: usize = 128;
 const ENOENT: i64 = -2;
 const EBADF: i64 = -9;
+const EAGAIN: i64 = -11;
 const ENOTDIR: i64 = -20;
+const ENFILE: i64 = -23;
+const EMFILE: i64 = -24;
+const EPIPE: i64 = -32;
 const ENAMETOOLONG: i64 = -36;
+
+/// El id que el ramfs usa para su raíz (ver agents/ramfs).
+const RAMFS_ROOT: u64 = 0x7fff_ffff;
+
+// ---------------------------------------------------------------- pipes --
+
+const NPIPES: usize = 8;
+const PIPE_BUF: usize = 1024;
+const NPARK: usize = 8;
+
+#[derive(Clone, Copy)]
+struct PReader {
+    who: u32,
+    want: u8,
+}
+
+#[derive(Clone, Copy)]
+struct PWriter {
+    who: u32,
+    len: u8,
+    bytes: [u8; 32],
+}
+
+struct Pipe {
+    used: bool,
+    buf: [u8; PIPE_BUF],
+    rd: usize,
+    len: usize,
+    /// Archivos abiertos (no fds) apuntando a cada extremo.
+    readers: u32,
+    writers: u32,
+    // Colas FIFO de aparcados (anillos pequeños).
+    pr: [PReader; NPARK],
+    pr_h: usize,
+    pr_n: usize,
+    pw: [PWriter; NPARK],
+    pw_h: usize,
+    pw_n: usize,
+}
+
+const PIPE_FREE: Pipe = Pipe {
+    used: false,
+    buf: [0; PIPE_BUF],
+    rd: 0,
+    len: 0,
+    readers: 0,
+    writers: 0,
+    pr: [PReader { who: 0, want: 0 }; NPARK],
+    pr_h: 0,
+    pr_n: 0,
+    pw: [PWriter { who: 0, len: 0, bytes: [0; 32] }; NPARK],
+    pw_h: 0,
+    pw_n: 0,
+};
+static mut PIPES: [Pipe; NPIPES] = [PIPE_FREE; NPIPES];
+
+fn pipes() -> &'static mut [Pipe; NPIPES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(PIPES) }
+}
+
+fn pipe_pop(p: &mut Pipe, want: usize, out: &mut [u8; 32]) -> usize {
+    let n = want.min(32).min(p.len);
+    for b in out.iter_mut().take(n) {
+        *b = p.buf[p.rd];
+        p.rd = (p.rd + 1) % PIPE_BUF;
+        p.len -= 1;
+    }
+    n
+}
+
+fn pipe_push(p: &mut Pipe, bytes: &[u8]) {
+    for &b in bytes {
+        p.buf[(p.rd + p.len) % PIPE_BUF] = b;
+        p.len += 1;
+    }
+}
+
+fn reply_read(who: u32, bytes: &[u8]) {
+    let mut r = Message::new(tag::READ_R);
+    r.corr = 1; // convención: "soy un flujo, no pidas más trozos"
+    r.data[0] = 0;
+    r.put_bytes(bytes);
+    user::send(who, &r);
+}
+
+fn reply_write(who: u32, result: i64) {
+    let mut r = Message::new(tag::WRITE_R);
+    r.data[0] = result as u64;
+    user::send(who, &r);
+}
+
+/// El motor de la tubería: tras CUALQUIER cambio de estado, drenar todo
+/// el progreso posible — datos a lectores aparcados, hueco a escritores
+/// aparcados, EOF y EPIPE a quien ya no tiene contraparte.
+fn pump(pi: usize) {
+    let p = &mut pipes()[pi];
+    loop {
+        let mut progress = false;
+
+        if p.len > 0 && p.pr_n > 0 {
+            let r = p.pr[p.pr_h];
+            p.pr_h = (p.pr_h + 1) % NPARK;
+            p.pr_n -= 1;
+            let mut out = [0u8; 32];
+            let n = pipe_pop(p, r.want as usize, &mut out);
+            reply_read(r.who, &out[..n]);
+            progress = true;
+        }
+
+        if p.pw_n > 0 && PIPE_BUF - p.len >= p.pw[p.pw_h].len as usize {
+            let w = p.pw[p.pw_h];
+            p.pw_h = (p.pw_h + 1) % NPARK;
+            p.pw_n -= 1;
+            if p.readers == 0 {
+                reply_write(w.who, EPIPE);
+            } else {
+                pipe_push(p, &w.bytes[..w.len as usize]);
+                reply_write(w.who, w.len as i64);
+            }
+            progress = true;
+        }
+
+        // Sin escritores y sin datos: EOF para todo lector aparcado.
+        if p.writers == 0 && p.len == 0 && p.pr_n > 0 {
+            let r = p.pr[p.pr_h];
+            p.pr_h = (p.pr_h + 1) % NPARK;
+            p.pr_n -= 1;
+            reply_read(r.who, &[]);
+            progress = true;
+        }
+
+        // Sin lectores: EPIPE para todo escritor aparcado.
+        if p.readers == 0 && p.pw_n > 0 {
+            let w = p.pw[p.pw_h];
+            p.pw_h = (p.pw_h + 1) % NPARK;
+            p.pw_n -= 1;
+            reply_write(w.who, EPIPE);
+            progress = true;
+        }
+
+        if !progress {
+            break;
+        }
+    }
+    if p.readers == 0 && p.writers == 0 {
+        *p = PIPE_FREE; // la tubería vuelve al almacén
+    }
+}
+
+// --------------------------------------- archivos abiertos (tabla global)
 
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     Free,
     /// Un archivo o directorio de un FS: qué agente lo sirve + id + metadatos.
     Fs { fs: u32, id: u64, size: u64, is_dir: bool },
+    /// Extremos de una tubería (índice en PIPES).
+    PipeR(usize),
+    PipeW(usize),
 }
 
-/// El id que el ramfs usa para su raíz (ver agents/ramfs).
-const RAMFS_ROOT: u64 = 0x7fff_ffff;
-
 #[derive(Clone, Copy)]
-struct Fd {
-    owner: u32,
+struct Of {
     node: Node,
     /// offset de lectura, o índice de readdir si es directorio.
     pos: u64,
+    /// Cuántos fd (de cualquier proceso) apuntan aquí.
+    refs: u32,
     /// ¿ya emitimos la entrada sintética "disk" en el readdir de la raíz?
     disk_emitted: bool,
 }
 
-const FREE: Fd = Fd { owner: 0, node: Node::Free, pos: 0, disk_emitted: false };
-static mut FDS: [Fd; MAX_FDS] = [FREE; MAX_FDS];
+const MAX_OF: usize = 64;
+const OF_FREE: Of = Of { node: Node::Free, pos: 0, refs: 0, disk_emitted: false };
+static mut OFS: [Of; MAX_OF] = [OF_FREE; MAX_OF];
 
-fn fds() -> &'static mut [Fd; MAX_FDS] {
+fn ofs() -> &'static mut [Of; MAX_OF] {
     // Un solo hilo (el bucle de mensajes): acceso exclusivo de facto.
-    unsafe { &mut *core::ptr::addr_of_mut!(FDS) }
+    unsafe { &mut *core::ptr::addr_of_mut!(OFS) }
 }
+
+fn of_alloc(node: Node) -> Option<usize> {
+    let slot = ofs().iter().position(|o| o.node == Node::Free)?;
+    ofs()[slot] = Of { node, pos: 0, refs: 1, disk_emitted: false };
+    Some(slot)
+}
+
+/// Un fd menos apuntando a este archivo abierto. El último apaga la luz
+/// (y, si era un extremo de tubería, se lo cuenta a la tubería).
+fn of_unref(idx: usize) {
+    let of = &mut ofs()[idx];
+    of.refs -= 1;
+    if of.refs > 0 {
+        return;
+    }
+    let node = of.node;
+    *of = OF_FREE;
+    match node {
+        Node::PipeR(pi) => {
+            pipes()[pi].readers -= 1;
+            pump(pi);
+        }
+        Node::PipeW(pi) => {
+            pipes()[pi].writers -= 1;
+            pump(pi);
+        }
+        _ => {}
+    }
+}
+
+// ------------------------------------ descriptores (tabla por proceso) --
+
+const NPROC: usize = 64;
+const NFD: usize = 16;
+const FD_FREE: u8 = 0xff;
+const FD_CONSOLE: u8 = 0xfe;
+
+#[derive(Clone, Copy)]
+struct ProcFds {
+    fd: [u8; NFD],
+    init: bool,
+}
+
+const PROC_NONE: ProcFds = ProcFds { fd: [FD_FREE; NFD], init: false };
+static mut PROCS: [ProcFds; NPROC] = [PROC_NONE; NPROC];
+
+/// La tabla de fds de `owner`, creándola con la herencia implícita de
+/// siempre: 0, 1 y 2 son la consola.
+fn proc_fds(owner: u32) -> &'static mut [u8; NFD] {
+    let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
+    let p = &mut procs[owner as usize % NPROC];
+    if !p.init {
+        *p = PROC_NONE;
+        p.fd[0] = FD_CONSOLE;
+        p.fd[1] = FD_CONSOLE;
+        p.fd[2] = FD_CONSOLE;
+        p.init = true;
+    }
+    &mut p.fd
+}
+
+enum Res {
+    Console,
+    Open(usize),
+    Bad,
+}
+
+fn resolve(owner: u32, fd: u64) -> Res {
+    if fd >= NFD as u64 {
+        return Res::Bad;
+    }
+    match proc_fds(owner)[fd as usize] {
+        FD_FREE => Res::Bad,
+        FD_CONSOLE => Res::Console,
+        idx => Res::Open(idx as usize),
+    }
+}
+
+fn fd_alloc(owner: u32) -> Option<usize> {
+    proc_fds(owner).iter().position(|&s| s == FD_FREE)
+}
+
+fn close_fd(owner: u32, fd: u64) -> i64 {
+    if fd >= NFD as u64 {
+        return EBADF;
+    }
+    let slot = proc_fds(owner)[fd as usize];
+    match slot {
+        FD_FREE => EBADF,
+        FD_CONSOLE => {
+            proc_fds(owner)[fd as usize] = FD_FREE;
+            0
+        }
+        idx => {
+            proc_fds(owner)[fd as usize] = FD_FREE;
+            of_unref(idx as usize);
+            0
+        }
+    }
+}
+
+// ----------------------------------------------------- FS por mensajes --
 
 /// RPC bloqueante con un sistema de archivos (ramfs o ext2: contestan
 /// al vuelo). Si el agente no existe (sin disco), error.
@@ -80,16 +342,43 @@ fn do_open(from: u32, msg: &Message) -> i64 {
     if (r.data[0] as i64) < 0 {
         return ENOENT;
     }
-    let Some(slot) = fds().iter().position(|f| f.node == Node::Free) else {
-        return -24; // -EMFILE
+    let Some(fd) = fd_alloc(from) else { return EMFILE };
+    let node = Node::Fs { fs, id: r.data[0], size: r.data[1], is_dir: r.data[2] != 0 };
+    let Some(of) = of_alloc(node) else { return ENFILE };
+    proc_fds(from)[fd] = of as u8;
+    fd as i64
+}
+
+/// pipe(): una tubería nueva con sus dos extremos ya instalados en la
+/// tabla del solicitante. Desarma TODO si algo falla a mitad: reservar
+/// primero, tocar el estado de la tubería al final.
+fn do_pipe(from: u32, reply: &mut Message) -> i64 {
+    let Some(pi) = pipes().iter().position(|p| !p.used) else { return ENFILE };
+    let Some(ro) = of_alloc(Node::PipeR(pi)) else { return ENFILE };
+    let Some(wo) = of_alloc(Node::PipeW(pi)) else {
+        ofs()[ro] = OF_FREE;
+        return ENFILE;
     };
-    fds()[slot] = Fd {
-        owner: from,
-        node: Node::Fs { fs, id: r.data[0], size: r.data[1], is_dir: r.data[2] != 0 },
-        pos: 0,
-        disk_emitted: false,
+    let Some(rfd) = fd_alloc(from) else {
+        ofs()[ro] = OF_FREE;
+        ofs()[wo] = OF_FREE;
+        return EMFILE;
     };
-    slot as i64 + 3 // los fd públicos empiezan en 3
+    proc_fds(from)[rfd] = ro as u8;
+    let Some(wfd) = fd_alloc(from) else {
+        proc_fds(from)[rfd] = FD_FREE;
+        ofs()[ro] = OF_FREE;
+        ofs()[wo] = OF_FREE;
+        return EMFILE;
+    };
+    proc_fds(from)[wfd] = wo as u8;
+    let p = &mut pipes()[pi];
+    *p = PIPE_FREE;
+    p.used = true;
+    p.readers = 1;
+    p.writers = 1;
+    reply.data[1] = wfd as u64;
+    rfd as i64
 }
 
 /// ¿Hay disco? Se pregunta una vez (LOOKUP de la raíz al ext2) y se
@@ -106,12 +395,7 @@ fn disk_present() -> bool {
     }
 }
 
-/// Devuelve el Fd si pertenece a quien pregunta.
-fn get(from: u32, public_fd: u64) -> Option<usize> {
-    let idx = (public_fd as usize).checked_sub(3)?;
-    let f = fds().get(idx)?;
-    (f.node != Node::Free && f.owner == from).then_some(idx)
-}
+// ------------------------------------------------------- el bucle -------
 
 #[no_mangle]
 pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
@@ -135,6 +419,68 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 continue;
             }
 
+            // ---- avisos del puente: herencia y defunción ----------------
+            tag::FD_FORK => {
+                let child = (msg.data[0] as usize) % NPROC;
+                let parent_tab = *proc_fds(from);
+                for &slot in parent_tab.iter() {
+                    if slot != FD_FREE && slot != FD_CONSOLE {
+                        ofs()[slot as usize].refs += 1;
+                    }
+                }
+                let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
+                procs[child] = ProcFds { fd: parent_tab, init: true };
+                continue; // sin respuesta
+            }
+
+            tag::FD_EXIT => {
+                for fd in 0..NFD as u64 {
+                    let _ = close_fd(from, fd);
+                }
+                let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
+                procs[from as usize % NPROC] = PROC_NONE;
+                continue; // sin respuesta
+            }
+
+            // ---- tuberías y duplicación ---------------------------------
+            tag::PIPE => {
+                reply.tag = tag::PIPE_R;
+                let r = do_pipe(from, &mut reply);
+                reply.data[0] = r as u64;
+            }
+
+            tag::DUP3 => {
+                reply.tag = tag::DUP3_R;
+                let old = msg.data[0];
+                reply.data[0] = (|| -> i64 {
+                    let slot = match resolve(from, old) {
+                        Res::Bad => return EBADF,
+                        Res::Console => FD_CONSOLE,
+                        Res::Open(i) => i as u8,
+                    };
+                    let new = if msg.data[1] == u64::MAX {
+                        match fd_alloc(from) {
+                            Some(f) => f as u64,
+                            None => return EMFILE,
+                        }
+                    } else {
+                        msg.data[1]
+                    };
+                    if new >= NFD as u64 {
+                        return EBADF;
+                    }
+                    if new == old {
+                        return new as i64;
+                    }
+                    let _ = close_fd(from, new); // dup2 cierra el destino
+                    proc_fds(from)[new as usize] = slot;
+                    if slot != FD_CONSOLE {
+                        ofs()[slot as usize].refs += 1;
+                    }
+                    new as i64
+                })() as u64;
+            }
+
             tag::OPEN => {
                 reply.tag = tag::OPEN_R;
                 reply.data[0] = do_open(from, &msg) as u64;
@@ -142,81 +488,136 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
 
             tag::CLOSE => {
                 reply.tag = tag::CLOSE_R;
-                match get(from, msg.data[0]) {
-                    Some(i) => {
-                        fds()[i] = FREE;
-                        reply.data[0] = 0;
-                    }
-                    None => reply.data[0] = if msg.data[0] < 3 { 0 } else { EBADF as u64 },
-                }
+                reply.data[0] = close_fd(from, msg.data[0]) as u64;
             }
 
             tag::WRITE => {
-                let fd = msg.data[0];
-                if fd == 1 || fd == 2 {
-                    let mut fwd = msg;
-                    fwd.corr = from as u64;
-                    user::send(agents::TTY, &fwd);
-                    continue; // la respuesta llegará del tty y se enrutará
+                match resolve(from, msg.data[0]) {
+                    Res::Console => {
+                        let mut fwd = msg;
+                        fwd.corr = from as u64;
+                        user::send(agents::TTY, &fwd);
+                        continue; // la respuesta llegará del tty y se enrutará
+                    }
+                    Res::Open(i) => {
+                        if let Node::PipeW(pi) = ofs()[i].node {
+                            let mut bytes = [0u8; 32];
+                            let len = msg.get_bytes(&mut bytes);
+                            let p = &mut pipes()[pi];
+                            if p.readers == 0 {
+                                reply.tag = tag::WRITE_R;
+                                reply.data[0] = EPIPE as u64;
+                            } else if PIPE_BUF - p.len >= len {
+                                pipe_push(p, &bytes[..len]);
+                                pump(pi);
+                                reply.tag = tag::WRITE_R;
+                                reply.data[0] = len as u64;
+                            } else if p.pw_n < NPARK {
+                                // Tubería llena: el escritor espera su turno.
+                                let t = (p.pw_h + p.pw_n) % NPARK;
+                                p.pw[t] = PWriter { who: from, len: len as u8, bytes };
+                                p.pw_n += 1;
+                                continue; // la respuesta la dará pump()
+                            } else {
+                                reply.tag = tag::WRITE_R;
+                                reply.data[0] = EAGAIN as u64;
+                            }
+                        } else {
+                            reply.tag = tag::WRITE_R;
+                            reply.data[0] = EBADF as u64; // escribir archivos: pendiente
+                        }
+                    }
+                    Res::Bad => {
+                        reply.tag = tag::WRITE_R;
+                        reply.data[0] = EBADF as u64;
+                    }
                 }
-                reply.tag = tag::WRITE_R;
-                reply.data[0] = EBADF as u64; // escribir archivos: cap. 10+
             }
 
             tag::READ => {
-                let fd = msg.data[0];
-                if fd == 0 {
-                    let mut fwd = msg;
-                    fwd.corr = from as u64;
-                    user::send(agents::TTY, &fwd);
-                    continue;
-                }
-                reply.tag = tag::READ_R;
-                match get(from, fd) {
-                    Some(i) => {
-                        let f = &fds()[i];
-                        let Node::Fs { fs, id, .. } = f.node else { unreachable!() };
-                        let mut rd = Message::new(tag::FREAD);
-                        rd.data[0] = id;
-                        rd.data[1] = f.pos;
-                        rd.data[2] = msg.data[2].min(32);
-                        match fs_call(fs, &rd) {
-                            Some(r) if (r.data[0] as i64) >= 0 => {
-                                fds()[i].pos += r.data[1];
-                                reply.data = r.data;
-                            }
-                            Some(r) => reply.data[0] = r.data[0],
-                            None => reply.data[0] = (-5i64) as u64,
-                        }
+                match resolve(from, msg.data[0]) {
+                    Res::Console => {
+                        let mut fwd = msg;
+                        fwd.corr = from as u64;
+                        user::send(agents::TTY, &fwd);
+                        continue;
                     }
-                    None => reply.data[0] = EBADF as u64,
+                    Res::Open(i) => match ofs()[i].node {
+                        Node::PipeR(pi) => {
+                            let want = (msg.data[2] as usize).clamp(1, 32);
+                            let p = &mut pipes()[pi];
+                            if p.len > 0 {
+                                let mut out = [0u8; 32];
+                                let n = pipe_pop(p, want, &mut out);
+                                pump(pi); // puede haber escritores esperando
+                                reply_read(from, &out[..n]);
+                            } else if p.writers == 0 {
+                                reply_read(from, &[]); // EOF
+                            } else if p.pr_n < NPARK {
+                                let t = (p.pr_h + p.pr_n) % NPARK;
+                                p.pr[t] = PReader { who: from, want: want as u8 };
+                                p.pr_n += 1;
+                            } else {
+                                reply.tag = tag::READ_R;
+                                reply.data[0] = EAGAIN as u64;
+                                user::send(from, &reply);
+                            }
+                            continue; // ya respondimos (o aparcamos)
+                        }
+                        Node::PipeW(_) | Node::Free => {
+                            reply.tag = tag::READ_R;
+                            reply.data[0] = EBADF as u64;
+                        }
+                        Node::Fs { fs, id, .. } => {
+                            reply.tag = tag::READ_R;
+                            let mut rd = Message::new(tag::FREAD);
+                            rd.data[0] = id;
+                            rd.data[1] = ofs()[i].pos;
+                            rd.data[2] = msg.data[2].min(32);
+                            match fs_call(fs, &rd) {
+                                Some(r) if (r.data[0] as i64) >= 0 => {
+                                    ofs()[i].pos += r.data[1];
+                                    reply.data = r.data;
+                                }
+                                Some(r) => reply.data[0] = r.data[0],
+                                None => reply.data[0] = (-5i64) as u64,
+                            }
+                        }
+                    },
+                    Res::Bad => {
+                        reply.tag = tag::READ_R;
+                        reply.data[0] = EBADF as u64;
+                    }
                 }
             }
 
             tag::READDIR => {
                 reply.tag = tag::READDIR_R;
-                match get(from, msg.data[0]) {
-                    Some(i) => {
-                        let f = &fds()[i];
-                        let Node::Fs { fs, id, is_dir, .. } = f.node else { unreachable!() };
+                match resolve(from, msg.data[0]) {
+                    Res::Open(i) => {
+                        let Node::Fs { fs, id, is_dir, .. } = ofs()[i].node else {
+                            reply.data[0] = ENOTDIR as u64;
+                            user::send(from, &reply);
+                            continue;
+                        };
                         if !is_dir {
                             reply.data[0] = ENOTDIR as u64;
                         } else {
                             let mut rd = Message::new(tag::FREADDIR);
                             rd.data[0] = id;
-                            rd.data[1] = f.pos;
+                            rd.data[1] = ofs()[i].pos;
                             let r = fs_call(fs, &rd).unwrap_or(Message::new(0));
                             if r.data[1] > 0 {
-                                fds()[i].pos += 1;
+                                ofs()[i].pos += 1;
                                 reply.data = r.data;
                             } else if fs == agents::RAMFS
                                 && id == RAMFS_ROOT
-                                && !f.disk_emitted
+                                && !ofs()[i].disk_emitted
                                 && disk_present()
                             {
                                 // El montaje sintético: "/disk" aparece al
                                 // final del listado de la raíz.
-                                fds()[i].disk_emitted = true;
+                                ofs()[i].disk_emitted = true;
                                 reply.put_bytes(b"disk");
                                 reply.data[0] = 4; // DT_DIR
                             } else {
@@ -224,28 +625,34 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                             }
                         }
                     }
-                    None => reply.data[0] = EBADF as u64,
+                    _ => reply.data[0] = EBADF as u64,
                 }
             }
 
             tag::STAT => {
                 reply.tag = tag::STAT_R;
-                match get(from, msg.data[0]) {
-                    Some(i) => {
-                        let Node::Fs { size, is_dir, .. } = fds()[i].node else {
-                            unreachable!()
-                        };
-                        reply.data[0] = size;
-                        reply.data[1] = if is_dir { 0o040755 } else { 0o100755 };
+                match resolve(from, msg.data[0]) {
+                    Res::Console => {
+                        reply.data[0] = 0;
+                        reply.data[1] = 0o020620; // chardev: la consola
                     }
-                    None => {
-                        if msg.data[0] < 3 {
+                    Res::Open(i) => match ofs()[i].node {
+                        Node::Fs { size, is_dir, .. } => {
+                            reply.data[0] = size;
+                            reply.data[1] = if is_dir { 0o040755 } else { 0o100755 };
+                        }
+                        Node::PipeR(_) | Node::PipeW(_) => {
                             reply.data[0] = 0;
-                            reply.data[1] = 0o020620; // chardev: la consola
-                        } else {
+                            reply.data[1] = 0o010600; // FIFO
+                        }
+                        Node::Free => {
                             reply.data[0] = EBADF as u64;
                             reply.data[1] = u64::MAX;
                         }
+                    },
+                    Res::Bad => {
+                        reply.data[0] = EBADF as u64;
+                        reply.data[1] = u64::MAX;
                     }
                 }
             }

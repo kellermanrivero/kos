@@ -47,6 +47,9 @@ pub mod sys {
     /// receive(filtro: ANY|AgentId, buf: *mut Message) -> remitente.
     /// Bloquea hasta que haya mensaje. Las notificaciones van primero.
     pub const RECEIVE: u64 = 0x1002;
+    /// reap(slot): liberar el slot (y la pila de kernel) de un agente
+    /// MUERTO. Solo privilegiados; lo invoca el PEA al completar un wait.
+    pub const AGENT_REAP: u64 = 0x1003;
     /// irq_subscribe(irq) — la IRQ llegará como notificación (bit irq%64).
     pub const IRQ_SUBSCRIBE: u64 = 0x1010;
     /// irq_ack(irq) — re-habilita la línea tras atender el dispositivo.
@@ -101,6 +104,8 @@ pub mod tag {
     /// data[0] = fd (≥0) o -errno.
     pub const OPEN_R: u32 = 0x13;
     /// Leer: data[0]=fd. → READ_R con bytes inline (len 0 = EOF).
+    /// Convención de flujo: si READ_R llega con corr=1, el fd es un flujo
+    /// (pipe): entregar lo que haya y no pedir más trozos.
     pub const READ: u32 = 0x14;
     pub const READ_R: u32 = 0x15;
     /// Cerrar: data[0]=fd.
@@ -113,6 +118,22 @@ pub mod tag {
     /// Metadatos: data[0]=fd. → data[0]=tamaño, data[1]=modo.
     pub const STAT: u32 = 0x1a;
     pub const STAT_R: u32 = 0x1b;
+
+    // --- Pipes y descriptores (cap. 13) -----------------------------------
+    /// Crear una tubería. → PIPE_R: data[0]=fd lectura, data[1]=fd escritura
+    /// (o data[0] = -errno).
+    pub const PIPE: u32 = 0x60;
+    pub const PIPE_R: u32 = 0x61;
+    /// Duplicar descriptor: data[0]=oldfd, data[1]=newfd (u64::MAX = el más
+    /// bajo libre). → DUP3_R: data[0] = newfd o -errno.
+    pub const DUP3: u32 = 0x62;
+    pub const DUP3_R: u32 = 0x63;
+    /// Aviso del puente en fork: data[0] = id del hijo. El hijo hereda la
+    /// tabla de descriptores del remitente (el padre). Sin respuesta.
+    pub const FD_FORK: u32 = 0x64;
+    /// Aviso del puente al morir un proceso: cerrar todos los descriptores
+    /// del remitente. Sin respuesta.
+    pub const FD_EXIT: u32 = 0x65;
 
     // --- Emulación POSIX (el puente ⇄ PEA) --------------------------------
     /// "He tenido un hijo": data[0] = id del hijo. Sin respuesta.

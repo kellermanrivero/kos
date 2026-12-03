@@ -15,5 +15,6 @@
 - [VirtIO y el disco](cap10-virtio-y-el-disco.md)
 - [El runtime de agentes: el silo](cap11-el-runtime-de-agentes.md)
 - [Copy-on-write: el fork que no copia](cap12-copy-on-write.md)
+- [Tuberías: el alma de UNIX](cap13-tuberias.md)
 
 [Epílogo](epilogo.md)

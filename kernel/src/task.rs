@@ -371,6 +371,32 @@ pub fn maybe_resched() {
     }
 }
 
+/// reap(slot): libera el slot y la pila de kernel de un agente MUERTO.
+/// El recolector que el comentario de exit_current llevaba prometiendo:
+/// lo invoca el PEA (privilegiado) cuando un wait recoge al difunto.
+pub fn sys_reap(slot: u64) -> i64 {
+    let table = agents();
+    if !table[current_id()].as_ref().map(|a| a.privileged).unwrap_or(false) {
+        return kos_abi::EPERM;
+    }
+    let slot = slot as usize;
+    if slot == 0 || slot >= MAX_AGENTS {
+        return kos_abi::EINVAL;
+    }
+    match table[slot].as_ref().map(|a| a.state) {
+        Some(State::Dead) => {
+            let a = table[slot].take().unwrap();
+            // La kstack por fin se recicla: el muerto ya no corre en ella.
+            let mut fa = FRAMES.lock();
+            for i in 0..KSTACK_PAGES as u64 {
+                fa.free(a.kstack_pa + i * PAGE_SIZE);
+            }
+            0
+        }
+        _ => kos_abi::EINVAL, // vivo o inexistente: no se cosecha
+    }
+}
+
 /// Intenta resolver un fault de escritura de EL0 como copy-on-write.
 /// Devuelve true si la página era COW y quedó lista para reintentar.
 pub fn try_cow(far: u64) -> bool {

@@ -5,6 +5,11 @@
 //! Eso es política POSIX, y vive aquí: una tabla de parentesco, los
 //! códigos de salida pendientes de recoger, y las esperas de wait4.
 //!
+//! Desde el cap. 13, además, el PEA es el sepulturero: cuando un wait
+//! recoge a un difunto, pide al kernel liberar su slot y su pila de
+//! kernel (syscall nativa `reap`, solo para privilegiados). Sin esto, la
+//! tabla de 64 agentes se agotaba en una tarde de comandos.
+//!
 //! Protocolo (con el puente del kernel hablando en nombre de cada uno):
 //!   PROC_BORN {hijo}  — "he tenido un hijo" (lo envía el padre)
 //!   PROC_EXIT {code}  — "muero" (lo envía el moribundo)
@@ -25,6 +30,10 @@ static mut PARENT: [u32; MAX] = [0; MAX];
 static mut ZOMBIE: [Option<u32>; MAX] = [None; MAX];
 /// waiting[p] = true si el agente p está bloqueado en wait4.
 static mut WAITING: [bool; MAX] = [false; MAX];
+/// reap falló (el difunto aún agonizaba): reintentar luego.
+static mut NEED_REAP: [bool; MAX] = [false; MAX];
+/// El primer padre que vimos: ese es init, el adoptante universal.
+static mut INIT: u32 = 0;
 
 fn parent() -> &'static mut [u32; MAX] {
     unsafe { &mut *core::ptr::addr_of_mut!(PARENT) }
@@ -34,6 +43,12 @@ fn zombie() -> &'static mut [Option<u32>; MAX] {
 }
 fn waiting() -> &'static mut [bool; MAX] {
     unsafe { &mut *core::ptr::addr_of_mut!(WAITING) }
+}
+fn need_reap() -> &'static mut [bool; MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(NEED_REAP) }
+}
+fn init_id() -> u32 {
+    unsafe { core::ptr::addr_of!(INIT).read() }
 }
 
 /// ¿Tiene `p` algún zombie que recoger? Devuelve (hijo, código).
@@ -57,10 +72,25 @@ fn send_wait_reply(to: u32, pid: i64, code: u32) {
     user::send(to, &r);
 }
 
+/// Pedir al kernel la tumba del difunto. Si aún agoniza (su PROC_EXIT
+/// nos llegó antes de que terminara de morir), se reintenta más tarde.
+fn try_reap(child: usize) {
+    if user::reap(child as u32) < 0 {
+        need_reap()[child] = true;
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
     let mut msg = Message::new(0);
     loop {
+        // Tumbas pendientes de la vuelta anterior.
+        for c in 0..MAX {
+            if need_reap()[c] && user::reap(c as u32) >= 0 {
+                need_reap()[c] = false;
+            }
+        }
+
         let from = user::receive(ANY, &mut msg);
         if from < 0 {
             continue;
@@ -72,6 +102,12 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 let child = msg.data[0] as usize;
                 if child < MAX {
                     parent()[child] = from;
+                    // Un slot reciclado no hereda deudas de su vida anterior.
+                    zombie()[child] = None;
+                }
+                if init_id() == 0 {
+                    // El primer proceso que forkea es init: el adoptante.
+                    unsafe { core::ptr::addr_of_mut!(INIT).write(from) };
                 }
             }
 
@@ -87,20 +123,37 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     waiting()[p as usize] = false;
                     parent()[me] = 0;
                     send_wait_reply(p, me as i64, code);
-                } else {
+                    try_reap(me);
+                } else if p != 0 {
                     zombie()[me] = Some(code); // a la sala de espera
+                } else {
+                    // Nadie lo registró (¿agente no-POSIX?): tumba directa.
+                    try_reap(me);
                 }
-                // Los hijos del muerto quedan huérfanos: los adopta init
-                // (el primer proceso POSIX que conozcamos... su padre: 0).
+                // Los hijos del muerto quedan huérfanos: los adopta init,
+                // cuyo bucle de wait los recogerá como propios.
+                let adopter = if init_id() != from { init_id() } else { 0 };
                 for c in 0..MAX {
                     if parent()[c] == from {
-                        parent()[c] = 0;
+                        parent()[c] = adopter;
+                    }
+                }
+                // Si init ya estaba esperando, dale un huérfano zombie ya.
+                let ii = init_id() as usize;
+                if adopter != 0 && waiting()[ii] {
+                    if let Some((child, ccode)) = reap_for(adopter) {
+                        waiting()[ii] = false;
+                        send_wait_reply(adopter, child as i64, ccode);
+                        try_reap(child);
                     }
                 }
             }
 
             tag::PROC_WAIT => match reap_for(from) {
-                Some((child, code)) => send_wait_reply(from, child as i64, code),
+                Some((child, code)) => {
+                    send_wait_reply(from, child as i64, code);
+                    try_reap(child);
+                }
                 None => {
                     // ¿Tiene hijos vivos siquiera?
                     let has_kids = (0..MAX).any(|c| parent()[c] == from);

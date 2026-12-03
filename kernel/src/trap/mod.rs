@@ -111,6 +111,9 @@ fn el0_sync(frame: &mut TrapFrame) {
                 frame.elr
             );
             crate::task::dump_current_walk(far);
+            // Que la muerte violenta también se registre: el padre que
+            // espera en wait4 debe despertar, y los pipes deben dar EOF.
+            crate::abi::notify_exit(128 + 11); // "murió por señal 11"
             crate::task::exit_current();
         }
     }
@@ -135,6 +138,9 @@ fn syscall(frame: &mut TrapFrame) {
         }
         sys::RECEIVE => {
             frame.x[0] = crate::ipc::sys_receive(frame.x[0], frame.x[1]) as u64;
+        }
+        sys::AGENT_REAP => {
+            frame.x[0] = crate::task::sys_reap(frame.x[0]) as u64;
         }
         sys::IRQ_SUBSCRIBE => {
             frame.x[0] = crate::ipc::sys_irq_subscribe(frame.x[0]) as u64;

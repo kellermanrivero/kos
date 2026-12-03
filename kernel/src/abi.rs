@@ -12,7 +12,10 @@ use crate::{ipc, println, task};
 use kos_abi::{agents, tag, Message};
 
 // Números de syscall de Linux en AArch64 (asm-generic/unistd.h).
+const SYS_DUP: u64 = 23;
+const SYS_DUP3: u64 = 24;
 const SYS_IOCTL: u64 = 29;
+const SYS_PIPE2: u64 = 59;
 const SYS_FACCESSAT: u64 = 48;
 const SYS_OPENAT: u64 = 56;
 const SYS_CLOSE: u64 = 57;
@@ -92,6 +95,9 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
         }
         SYS_WRITE => sys_write(a0, a1, a2 as usize),
         SYS_WRITEV => sys_writev(a0, a1, a2 as usize),
+        SYS_PIPE2 => sys_pipe2(a0),
+        SYS_DUP => sys_dup3(a0, u64::MAX),
+        SYS_DUP3 => sys_dup3(a0, a1),
         SYS_OPENAT => sys_openat(a1),
         SYS_CLOSE => sys_close(a0),
         SYS_READ => sys_read(a0, a1, a2 as usize),
@@ -100,10 +106,7 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
         SYS_NEWFSTATAT => sys_newfstatat(a1, a2, frame.x[3]),
         SYS_FACCESSAT => sys_faccessat(a1),
         SYS_EXIT | SYS_EXIT_GROUP => {
-            // Avisar al PEA (contabilidad de zombies y waits) y morir.
-            let mut msg = Message::new(tag::PROC_EXIT);
-            msg.data[0] = a0 & 0xff;
-            let _ = ipc::ksend(agents::PEA as usize, msg);
+            notify_exit(a0 & 0xff);
             task::exit_current();
         }
         SYS_SET_TID_ADDRESS => task::current_id() as i64,
@@ -126,6 +129,16 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
             ENOSYS
         }
     }
+}
+
+/// Avisos de defunción: al PEA (zombies y waits) y al VFS (cerrar los
+/// descriptores del muerto — sin esto, una tubería jamás daría EOF).
+/// Lo usan el exit() normal y la pena capital por fault.
+pub fn notify_exit(code: u64) {
+    let mut msg = Message::new(tag::PROC_EXIT);
+    msg.data[0] = code;
+    let _ = ipc::ksend(agents::PEA as usize, msg);
+    let _ = ipc::ksend(agents::VFS as usize, Message::new(tag::FD_EXIT));
 }
 
 /// Lee bytes del espacio del agente actual.
@@ -264,8 +277,10 @@ fn sys_read(fd: u64, buf: u64, count: usize) -> i64 {
         }
         copy_to_user(buf + total as u64, &bytes[..n]);
         total += n;
-        if fd == 0 || n < want as usize {
-            break; // consola: entregar lo que haya; archivo: trozo corto = fin
+        if fd == 0 || n < want as usize || r.corr == 1 {
+            // consola o flujo (corr=1: pipes): entregar lo que haya;
+            // archivo: trozo corto = fin.
+            break;
         }
     }
     total as i64
@@ -368,7 +383,35 @@ fn sys_fork(frame: &TrapFrame, child_stack: u64) -> i64 {
     let mut msg = Message::new(tag::PROC_BORN);
     msg.data[0] = child as u64;
     let _ = ipc::ksend(agents::PEA as usize, msg);
+    // Y al VFS: el hijo hereda los descriptores del padre. El orden está
+    // garantizado por el buzón FIFO: cualquier syscall posterior del hijo
+    // llegará al VFS DESPUÉS de este aviso.
+    let mut msg = Message::new(tag::FD_FORK);
+    msg.data[0] = child as u64;
+    let _ = ipc::ksend(agents::VFS as usize, msg);
     child as i64
+}
+
+/// pipe2(fds, flags): la tubería la fabrica el VFS; aquí solo se escriben
+/// los dos descriptores en el array del llamador.
+fn sys_pipe2(fds_va: u64) -> i64 {
+    let r = vfs_rpc(Message::new(tag::PIPE));
+    if (r.data[0] as i64) < 0 {
+        return r.data[0] as i64;
+    }
+    let mut raw = [0u8; 8];
+    raw[..4].copy_from_slice(&(r.data[0] as u32).to_le_bytes());
+    raw[4..].copy_from_slice(&(r.data[1] as u32).to_le_bytes());
+    copy_to_user(fds_va, &raw);
+    0
+}
+
+/// dup(old) / dup3(old, new): política del VFS (newfd = MAX ⇒ el más bajo).
+fn sys_dup3(old: u64, new: u64) -> i64 {
+    let mut msg = Message::new(tag::DUP3);
+    msg.data[0] = old;
+    msg.data[1] = new;
+    vfs_rpc(msg).data[0] as i64
 }
 
 /// Lee una cadena ≤63 bytes de la VA dada (para argv).

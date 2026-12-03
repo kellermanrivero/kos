@@ -31,9 +31,9 @@ el libro ya pagó quedan tachadas, con su capítulo:
 
 1. ~~**Copy-on-write en fork**~~ — pagada en el **capítulo 12** (y de
    regalo destapó el bug del TLS sin conmutar).
-2. **Pipes y herencia de descriptores** — el VFS ya tiene la tabla; falta
-   que fork la copie y un nodo tubería. Con eso, `ls | cat` y las
-   redirecciones.
+2. ~~**Pipes y herencia de descriptores**~~ — pagada en el **capítulo
+   13**: tabla de fds por proceso, archivos abiertos con refcount, ring
+   buffers con aparcamiento, y el recolector de agentes muertos.
 3. **Señales** — los stubs del cap. 9 esperan ser de verdad; SIGINT desde
    el tty (Ctrl-C) es el primer premio.
 4. **Transferencia masiva de datos** — sustituir los trozos de 32 bytes

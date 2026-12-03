@@ -50,6 +50,11 @@ pub fn call(dst: u32, msg: &Message, reply: &mut Message) -> i64 {
     receive(dst as u64, reply)
 }
 
+/// Libera el slot de un agente muerto (privilegiado; para el PEA).
+pub fn reap(slot: u32) -> i64 {
+    syscall3(crate::sys::AGENT_REAP, slot as u64, 0, 0)
+}
+
 pub fn irq_subscribe(irq: u32) -> i64 {
     syscall3(crate::sys::IRQ_SUBSCRIBE, irq as u64, 0, 0)
 }
