@@ -205,6 +205,22 @@ pub mod tag {
     pub const NET_INFO: u32 = 0x94;
     pub const NET_INFO_R: u32 = 0x95;
 
+    // --- TCP, cliente y de una sola conexión (cap. 22) --------------------
+    /// Conectar: data[0]=IP, data[1]=puerto. Se aparca hasta el apretón
+    /// de manos. → TCP_CONNECT_R: data[0]=0 o -errno.
+    pub const TCP_CONNECT: u32 = 0x96;
+    pub const TCP_CONNECT_R: u32 = 0x97;
+    /// Enviar: data[0]=len, data[1]=grant id (RO). → data[0]=n o -errno.
+    pub const TCP_SEND: u32 = 0x98;
+    pub const TCP_SEND_R: u32 = 0x99;
+    /// Recibir: data[0]=grant id (RW), data[1]=capacidad. Se aparca si no
+    /// hay datos. → data[0]=n (0 = el otro lado cerró) o -errno.
+    pub const TCP_RECV: u32 = 0x9c;
+    pub const TCP_RECV_R: u32 = 0x9d;
+    /// Cerrar (FIN y a otra cosa). → data[0]=0.
+    pub const TCP_CLOSE: u32 = 0x9e;
+    pub const TCP_CLOSE_R: u32 = 0x9f;
+
     // --- Transferencia masiva con grants (cap. 15) ------------------------
     /// read() grande: data[0]=fd, data[1]=len, data[2]=grant id (el dueño
     /// es el remitente). → READ_BIG_R: data[0]=bytes (0=EOF) o -errno

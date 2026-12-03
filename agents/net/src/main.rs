@@ -215,9 +215,10 @@ fn rd32(b: &[u8], o: usize) -> u32 {
     u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-/// El checksum de Internet (RFC 1071): suma de a 16 bits con acarreo.
-fn csum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
+/// El checksum de Internet (RFC 1071), por partes: acumular regiones
+/// (la última puede ser impar) y rematar. TCP lo exige con una
+/// pseudo-cabecera; de ahí la versión acumulable.
+fn csum_add(mut sum: u32, data: &[u8]) -> u32 {
     let mut i = 0;
     while i + 1 < data.len() {
         sum += rd16(data, i) as u32;
@@ -226,10 +227,18 @@ fn csum(data: &[u8]) -> u16 {
     if i < data.len() {
         sum += (data[i] as u32) << 8;
     }
+    sum
+}
+
+fn csum_fin(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+fn csum(data: &[u8]) -> u16 {
+    csum_fin(csum_add(0, data))
 }
 
 /// Caché ARP minúscula: solo hablamos con el gateway y el DNS.
@@ -293,9 +302,16 @@ fn handle_frame(net: &mut Net, buf_off: u64, len: usize) -> Option<(u16, u32, u1
             None
         }
         0x0800 if len >= 34 => {
-            // IPv4. Solo UDP, solo para nosotros, sin fragmentos.
+            // IPv4, solo para nosotros, sin fragmentos.
             let ihl = ((f[14] & 0xf) as usize) * 4;
-            if f[23] != 17 || rd32(f, 30) != OUR_IP {
+            if rd32(f, 30) != OUR_IP {
+                return None;
+            }
+            if f[23] == 6 {
+                tcp_input(net, f, len); // TCP (cap. 22)
+                return None;
+            }
+            if f[23] != 17 {
                 return None;
             }
             let udp = 14 + ihl;
@@ -341,6 +357,217 @@ fn next_hop_mac(net: &mut Net, dst_ip: u32) -> Option<[u8; 6]> {
         }
     }
     arp_cache().iter().find(|e| e.0 == want && e.2).map(|e| e.1)
+}
+
+/// Escribe la cabecera IPv4 (f[14..34]) con su checksum.
+fn ip_header(f: &mut [u8], dst_ip: u32, proto: u8, ip_len: usize) {
+    f[14] = 0x45;
+    f[15] = 0;
+    f[16..18].copy_from_slice(&be16(ip_len as u16));
+    f[18..20].copy_from_slice(&be16(0x4b4f));
+    f[20..22].copy_from_slice(&be16(0x4000)); // DF
+    f[22] = 64;
+    f[23] = proto;
+    f[24..26].fill(0);
+    f[26..30].copy_from_slice(&OUR_IP.to_be_bytes());
+    f[30..34].copy_from_slice(&dst_ip.to_be_bytes());
+    let ck = csum(&f[14..34]);
+    f[24..26].copy_from_slice(&ck.to_be_bytes());
+}
+
+// ------------------------------------------------------------- TCP ------
+//
+// Cliente, UNA conexión, sin retransmisión: entre nosotros y slirp no se
+// pierde nada (confesado en el cap. 22 — el temporizador de retransmisión
+// es EL ejercicio de TCP). Lo que sí hay: handshake completo, números de
+// secuencia, checksum con pseudo-cabecera, ventana real, FIN y RST.
+
+const TCP_RING: usize = 8192;
+const MSS: usize = 1460;
+
+const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
+const PSH: u8 = 0x08;
+const ACK: u8 = 0x10;
+
+struct Tcp {
+    state: u8, // 0 cerrado, 1 SYN enviado, 2 establecido
+    ip: u32,
+    port: u16,
+    lport: u16,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    ring: [u8; TCP_RING],
+    rd: usize,
+    len: usize,
+    peer_fin: bool,
+    parked_connect: Option<u32>,
+    parked_recv: Option<(u32, u32, usize)>, // (quién, grant, capacidad)
+}
+
+static mut TCPC: Tcp = Tcp {
+    state: 0,
+    ip: 0,
+    port: 0,
+    lport: 0xC000,
+    snd_nxt: 0,
+    rcv_nxt: 0,
+    ring: [0; TCP_RING],
+    rd: 0,
+    len: 0,
+    peer_fin: false,
+    parked_connect: None,
+    parked_recv: None,
+};
+
+fn tcp() -> &'static mut Tcp {
+    unsafe { &mut *core::ptr::addr_of_mut!(TCPC) }
+}
+
+fn reply1(who: u32, tag: u32, v: u64) {
+    let mut r = Message::new(tag);
+    r.data[0] = v;
+    user::send(who, &r);
+}
+
+/// Construye y transmite un segmento TCP de la conexión actual.
+fn tcp_output(net: &mut Net, flags: u8, payload: &[u8]) -> bool {
+    let t = tcp();
+    let Some(dst_mac) = next_hop_mac(net, t.ip) else { return false };
+    let opt = if flags & SYN != 0 { 4 } else { 0 }; // opción MSS en el SYN
+    let th = 20 + opt;
+    let ip_len = 20 + th + payload.len();
+    let mac = net.mac;
+    let f = buf_slice(TX_BUF + VNET_HDR as u64, 14 + ip_len);
+    eth_header(f, &dst_mac, &mac, 0x0800);
+    ip_header(f, t.ip, 6, ip_len);
+    let o = 34;
+    f[o..o + 2].copy_from_slice(&be16(t.lport));
+    f[o + 2..o + 4].copy_from_slice(&be16(t.port));
+    f[o + 4..o + 8].copy_from_slice(&t.snd_nxt.to_be_bytes());
+    let ackno = if flags & ACK != 0 { t.rcv_nxt } else { 0 };
+    f[o + 8..o + 12].copy_from_slice(&ackno.to_be_bytes());
+    f[o + 12] = ((th / 4) as u8) << 4;
+    f[o + 13] = flags;
+    let wnd = (TCP_RING - t.len).min(0xffff) as u16; // ventana: sitio real
+    f[o + 14..o + 16].copy_from_slice(&be16(wnd));
+    f[o + 16..o + 20].fill(0); // checksum y urgente: luego / nunca
+    if flags & SYN != 0 {
+        f[o + 20] = 2;
+        f[o + 21] = 4;
+        f[o + 22..o + 24].copy_from_slice(&be16(MSS as u16));
+    }
+    f[o + th..o + th + payload.len()].copy_from_slice(payload);
+    // El checksum TCP es OBLIGATORIO, y con pseudo-cabecera: las IPs, el
+    // protocolo y la longitud del segmento se suman aunque no viajen aquí.
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&OUR_IP.to_be_bytes());
+    pseudo[4..8].copy_from_slice(&t.ip.to_be_bytes());
+    pseudo[9] = 6;
+    pseudo[10..12].copy_from_slice(&be16((th + payload.len()) as u16));
+    let ck = csum_fin(csum_add(csum_add(0, &pseudo), &f[o..o + th + payload.len()]));
+    f[o + 16..o + 18].copy_from_slice(&ck.to_be_bytes());
+    net.tx(14 + ip_len);
+    true
+}
+
+/// Entrega datos del anillo al RECV aparcado, si lo hay.
+fn tcp_pump() {
+    let t = tcp();
+    if let Some((who, gid, cap)) = t.parked_recv {
+        if t.len > 0 {
+            t.parked_recv = None;
+            tcp_deliver(who, gid, cap);
+        } else if t.peer_fin {
+            t.parked_recv = None;
+            reply1(who, tag::TCP_RECV_R, 0); // EOF civilizado
+        }
+    }
+}
+
+fn tcp_deliver(who: u32, gid: u32, cap: usize) {
+    let t = tcp();
+    let n = t.len.min(cap).min(2048);
+    let mut tmp = [0u8; 2048];
+    for (i, b) in tmp.iter_mut().enumerate().take(n) {
+        *b = t.ring[(t.rd + i) % TCP_RING];
+    }
+    if user::gcopy(who, gid, 0, tmp.as_ptr() as u64, n as u64, true) < 0 {
+        reply1(who, tag::TCP_RECV_R, (-14i64) as u64);
+        return;
+    }
+    t.rd = (t.rd + n) % TCP_RING;
+    t.len -= n;
+    reply1(who, tag::TCP_RECV_R, n as u64);
+}
+
+/// Un segmento TCP entrante de la conexión actual.
+fn tcp_input(net: &mut Net, f: &[u8], len: usize) {
+    let ihl = ((f[14] & 0xf) as usize) * 4;
+    let o = 14 + ihl;
+    if len < o + 20 {
+        return;
+    }
+    let t = tcp();
+    if t.state == 0 {
+        return;
+    }
+    if rd32(f, 26) != t.ip || rd16(f, o) != t.port || rd16(f, o + 2) != t.lport {
+        return; // de otra conversación (o de un pasado reciclado)
+    }
+    let seq = rd32(f, o + 4);
+    let flags = f[o + 13];
+    let th = ((f[o + 12] >> 4) as usize) * 4;
+    let ip_total = rd16(f, 16) as usize;
+    let plen = ip_total.saturating_sub(ihl + th).min(len.saturating_sub(o + th));
+
+    if flags & RST != 0 {
+        t.state = 0;
+        if let Some(who) = t.parked_connect.take() {
+            reply1(who, tag::TCP_CONNECT_R, (-104i64) as u64); // ECONNRESET
+        }
+        if let Some((who, _, _)) = t.parked_recv.take() {
+            reply1(who, tag::TCP_RECV_R, (-104i64) as u64);
+        }
+        return;
+    }
+
+    if t.state == 1 && flags & (SYN | ACK) == SYN | ACK {
+        t.rcv_nxt = seq.wrapping_add(1);
+        t.state = 2;
+        tcp_output(net, ACK, &[]); // el tercer apretón
+        if let Some(who) = t.parked_connect.take() {
+            reply1(who, tag::TCP_CONNECT_R, 0);
+        }
+        return;
+    }
+    if t.state != 2 {
+        return;
+    }
+
+    let mut progress = false;
+    if plen > 0 && seq == t.rcv_nxt {
+        // En orden: al anillo (lo que quepa; lo demás se re-pide solo,
+        // porque nuestro ACK corto hará a slirp reenviar).
+        let take = plen.min(TCP_RING - t.len);
+        for i in 0..take {
+            let idx = (t.rd + t.len) % TCP_RING;
+            t.ring[idx] = f[o + th + i];
+            t.len += 1;
+        }
+        t.rcv_nxt = t.rcv_nxt.wrapping_add(take as u32);
+        progress = true;
+    }
+    if flags & FIN != 0 && seq.wrapping_add(plen as u32) == t.rcv_nxt {
+        t.peer_fin = true;
+        t.rcv_nxt = t.rcv_nxt.wrapping_add(1); // el FIN ocupa un número
+        progress = true;
+    }
+    if progress || plen > 0 {
+        tcp_output(net, ACK, &[]); // ACK nuevo, o re-ACK de duplicados
+    }
+    tcp_pump();
 }
 
 /// Construye y envía un datagrama UDP con la carga ya en `payload`.
@@ -470,6 +697,86 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                 reply.data[0] = OUR_IP as u64;
                 reply.data[1] = GW_IP as u64;
                 reply.data[2] = DNS_IP as u64;
+            }
+
+            // ---- TCP (cap. 22) ------------------------------------------
+            tag::TCP_CONNECT => {
+                let t = tcp();
+                if t.state != 0 {
+                    reply1(from, tag::TCP_CONNECT_R, (-16i64) as u64); // EBUSY
+                    continue;
+                }
+                t.ip = msg.data[0] as u32;
+                t.port = msg.data[1] as u16;
+                t.lport = t.lport.wrapping_add(1).max(0xC000); // puerto nuevo por conexión
+                t.snd_nxt = 0x4b4f_0000;
+                t.rcv_nxt = 0;
+                t.rd = 0;
+                t.len = 0;
+                t.peer_fin = false;
+                t.parked_recv = None;
+                t.state = 1;
+                if !tcp_output(&mut net, SYN, &[]) {
+                    t.state = 0;
+                    reply1(from, tag::TCP_CONNECT_R, (-113i64) as u64);
+                    continue;
+                }
+                t.snd_nxt = t.snd_nxt.wrapping_add(1); // el SYN ocupa un número
+                t.parked_connect = Some(from); // contestamos con el SYN/ACK
+                continue;
+            }
+
+            tag::TCP_SEND => {
+                let (len, gid) = (msg.data[0], msg.data[1] as u32);
+                let t = tcp();
+                if t.state != 2 {
+                    reply1(from, tag::TCP_SEND_R, (-107i64) as u64); // ENOTCONN
+                    continue;
+                }
+                let mut staging = [0u8; MSS];
+                let mut done = 0u64;
+                while done < len {
+                    let n = ((len - done) as usize).min(MSS);
+                    if user::gcopy(from, gid, done, staging.as_mut_ptr() as u64, n as u64, false) < 0 {
+                        break;
+                    }
+                    if !tcp_output(&mut net, PSH | ACK, &staging[..n]) {
+                        break;
+                    }
+                    tcp().snd_nxt = tcp().snd_nxt.wrapping_add(n as u32);
+                    done += n as u64;
+                }
+                reply1(from, tag::TCP_SEND_R, done);
+                continue;
+            }
+
+            tag::TCP_RECV => {
+                let (gid, cap) = (msg.data[0] as u32, msg.data[1] as usize);
+                let t = tcp();
+                if t.len > 0 {
+                    tcp_deliver(from, gid, cap);
+                } else if t.peer_fin {
+                    reply1(from, tag::TCP_RECV_R, 0);
+                } else if t.state != 2 {
+                    reply1(from, tag::TCP_RECV_R, (-107i64) as u64);
+                } else if t.parked_recv.is_none() {
+                    t.parked_recv = Some((from, gid, cap));
+                } else {
+                    reply1(from, tag::TCP_RECV_R, (-16i64) as u64);
+                }
+                continue;
+            }
+
+            tag::TCP_CLOSE => {
+                let t = tcp();
+                if t.state == 2 {
+                    tcp_output(&mut net, FIN | ACK, &[]);
+                }
+                t.state = 0;
+                t.parked_connect = None;
+                t.parked_recv = None;
+                reply1(from, tag::TCP_CLOSE_R, 0);
+                continue;
             }
             _ => continue,
         }
