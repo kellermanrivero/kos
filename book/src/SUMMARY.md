@@ -20,5 +20,6 @@
 - [Grants: datos a granel entre dominios](cap15-grants.md)
 - [El directorio actual: un interludio](cap16-el-directorio-actual.md)
 - [virtio-net: K OS sale a Internet](cap17-virtio-net.md)
+- [El silo adulto: ciclo de vida, links y rendición](cap18-el-silo-adulto.md)
 
 [Epílogo](epilogo.md)

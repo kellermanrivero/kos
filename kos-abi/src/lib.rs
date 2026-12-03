@@ -230,13 +230,18 @@ pub mod tag {
     /// Invocar al actor `nombre` (bytes inline): data[0] = argumento.
     /// Si no existe, el silo lo ACTIVA (actores virtuales a la Orleans).
     pub const SILO_CALL: u32 = 0x50;
-    /// data[0] = resultado; data[1] = 1 si el actor acaba de ser
-    /// reiniciado por el supervisor (tu llamada lo mató y renació).
+    /// data[0] = resultado; data[1]: 1 = el actor acaba de ser reiniciado
+    /// por el supervisor; 2 = abandonado (demasiados reinicios: give up).
     pub const SILO_CALL_R: u32 = 0x51;
     /// Censo: data[0] = índice n. → nombre inline (len 0 = no hay más),
-    /// data[0] = (reinicios << 32) | mensajes procesados.
+    /// data[0] = [63:60] estado (0 activo, 1 dormido en el almacén,
+    /// 2 abandonado) | [59:32] reinicios | [31:0] mensajes.
     pub const SILO_LIST: u32 = 0x52;
     pub const SILO_LIST_R: u32 = 0x53;
+    /// Enlazar dos actores (Erlang): bytes = "a b". Si uno se estrella,
+    /// el otro cae con él. → SILO_LINK_R: data[0] = 0 o -errno.
+    pub const SILO_LINK: u32 = 0x54;
+    pub const SILO_LINK_R: u32 = 0x55;
 
     // --- VFS ⇄ sistemas de archivos (ramfs, ext2) -------------------------
     /// Resolver ruta (bytes inline) → data[0]=id de nodo o -errno,

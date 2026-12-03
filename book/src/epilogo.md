@@ -48,10 +48,11 @@ el libro ya pagó quedan tachadas, con su capítulo:
    real. TCP queda como el ejercicio estrella.
 7. **SMP** — despertar los otros cores (`sev`), un lock de verdad en el
    planificador, y el modelo de actores demostrando por qué escala.
-8. **El silo adulto** — links, monitores, estrategias de supervisión,
-   persistencia de actores vía VFS: Orleans de juguete a Orleans de
-   verdad. Y la pregunta de investigación del proyecto: ¿puede un *driver*
-   ser un actor ligero supervisado?
+8. ~~**El silo adulto**~~ — pagada en el **capítulo 18**: desactivación
+   LRU con almacén de estado, links que comparten destino, y el
+   supervisor que sabe rendirse. Monitores y almacén externo quedan de
+   ejercicio; la pregunta del driver-actor, abierta pero ya de
+   ingeniería (§18.4).
 
 ## Las cicatrices, coleccionadas
 
