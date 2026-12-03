@@ -26,6 +26,7 @@ const MANIFEST: &[(&str, usize)] = &[
     ("boot/blk", kos_abi::agents::BLK as usize),
     ("boot/ext2", kos_abi::agents::EXT2 as usize),
     ("boot/net", kos_abi::agents::NET as usize),
+    ("boot/gdir", kos_abi::agents::GDIR as usize),
 ];
 
 /// Busca un dispositivo virtio concreto (2=blk, 1=net) entre los slots

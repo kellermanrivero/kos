@@ -506,6 +506,14 @@ pub extern "C" fn umain(instance: u64, _x1: u64) -> ! {
                     else {
                         return -2; // ENOENT: aquí no vive nadie con ese nombre
                     };
+                    let my_slot = if unsafe { core::ptr::addr_of!(INSTANCE).read() } == 2 {
+                        agents::SILO2
+                    } else {
+                        agents::SILO
+                    };
+                    if dest == my_slot {
+                        return 0; // ya vive aquí: mudanza de cero metros
+                    }
                     let a = actors()[i];
                     // La oferta: el registro entero en un mensaje.
                     let mut offer = Message::new(tag::SILO_TAKE);
@@ -535,6 +543,12 @@ pub extern "C" fn umain(instance: u64, _x1: u64) -> ! {
                         }
                     }
                     store_save(i); // fila vacía: name_len 0 = tumba
+                    // Contárselo al directorio (fire-and-forget): el
+                    // directorio refleja las mudanzas, no las gobierna.
+                    let mut set = Message::new(tag::DIR_SET);
+                    set.data[0] = dest as u64;
+                    set.put_bytes(&a.name[..a.name_len]);
+                    let _ = user::send(agents::GDIR, &set);
                     user::debug_print("[silo] actor emigrado: aqui ya no vive\n");
                     0
                 })() as u64;

@@ -115,6 +115,7 @@ pub mod agents {
     pub const BLK2: u32 = 9; // el MISMO binario blk, segundo disco (cap. 29)
     pub const EXT2B: u32 = 10; // el MISMO binario ext2, sobre el blk2
     pub const SILO2: u32 = 11; // segundo silo: destino de migraciones (cap. 30)
+    pub const GDIR: u32 = 12; // el directorio de grains (cap. 31)
 }
 
 /// El vocabulario entre agentes. data[] según el tag.
@@ -189,6 +190,20 @@ pub mod tag {
     /// Desmontar: bytes=prefijo. → 0/-errno.
     pub const UMOUNT: u32 = 0xa6;
     pub const UMOUNT_R: u32 = 0xa7;
+
+    // --- El directorio de grains (cap. 31) ----------------------------------
+    /// ¿En qué silo vive este nombre? bytes=nombre, data[0]=pista (0 =
+    /// que decida la política de hash). Si no existe, LO COLOCA.
+    /// → DIR_LOOKUP_R: data[0]=silo.
+    pub const DIR_LOOKUP: u32 = 0xa8;
+    pub const DIR_LOOKUP_R: u32 = 0xa9;
+    /// Mudanza consumada (lo envía el silo origen): bytes=nombre,
+    /// data[0]=silo nuevo. → DIR_SET_R.
+    pub const DIR_SET: u32 = 0xaa;
+    pub const DIR_SET_R: u32 = 0xab;
+    /// Censo: data[0]=n → nombre inline, data[0]=silo.
+    pub const DIR_LIST: u32 = 0xac;
+    pub const DIR_LIST_R: u32 = 0xad;
 
     // --- unlink / mkdir (cap. 26) ------------------------------------------
     /// bytes = ruta (el VFS resuelve el cwd y enruta al FS).

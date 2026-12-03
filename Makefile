@@ -8,7 +8,7 @@ DISK     := target/disk.img
 DISK2    := target/disk2.img
 MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)
 OBJCOPY  := aarch64-none-elf-objcopy
-AGENTS   := pea vfs tty ramfs blk ext2 silo net
+AGENTS   := pea vfs tty ramfs blk ext2 silo net gdir
 
 .PHONY: all build agents userland initramfs disk redisk run gdb test clippy book serve-book clean
 

@@ -33,5 +33,6 @@
 - [Buzones por actor: el silo completa su tesis](cap28-buzones-por-actor.md)
 - [La tabla de montajes: un mount de verdad](cap29-montajes.md)
 - [Migración: un actor se muda de silo](cap30-migracion.md)
+- [El directorio de grains: nadie pregunta dónde](cap31-el-directorio.md)
 
 [Epílogo](epilogo.md)

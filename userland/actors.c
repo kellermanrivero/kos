@@ -14,7 +14,11 @@
 
 #define KOS_SEND 0x1001
 #define KOS_RECV 0x1002
-static int SILO = 7; /* cambiable con @N al final de la orden */
+static int SILO = 7;   /* cambiable con @N al final de la orden */
+static int MANUAL = 0; /* @N presente: saltarse el directorio */
+#define GDIR 12
+#define DIR_LOOKUP 0xa8
+#define DIR_LIST   0xac
 #define SILO_CALL  0x50
 #define SILO_LIST  0x52
 #define SILO_LINK  0x54
@@ -43,9 +47,23 @@ static int get_bytes(struct kmsg *m, char *out) {
     return len;
 }
 
-static int silo_rpc(struct kmsg *m) {
-    if (syscall(KOS_SEND, SILO, m) < 0) return -1;
-    return syscall(KOS_RECV, SILO, m) < 0 ? -1 : 0;
+static int rpc(int dst, struct kmsg *m) {
+    if (syscall(KOS_SEND, dst, m) < 0) return -1;
+    return syscall(KOS_RECV, dst, m) < 0 ? -1 : 0;
+}
+
+static int silo_rpc(struct kmsg *m) { return rpc(SILO, m); }
+
+/* Sin @N: preguntar al directorio donde vive (y colocarlo si es nuevo).
+ * hint: silo preferido si no existe (0 = que decida el hash). */
+static void dir_route(const char *name, int hint) {
+    if (MANUAL) return;
+    struct kmsg d = { 0 };
+    d.tag = DIR_LOOKUP;
+    d.data[0] = hint;
+    put_bytes(&d, name, strlen(name));
+    if (rpc(GDIR, &d) == 0 && (long long)d.data[0] > 0)
+        SILO = (int)d.data[0];
 }
 
 int main(int argc, char **argv) {
@@ -54,7 +72,22 @@ int main(int argc, char **argv) {
     /* "@11" como ultimo argumento: hablar con ese silo. */
     if (argc >= 2 && argv[argc - 1][0] == '@') {
         SILO = atoi(argv[argc - 1] + 1);
+        MANUAL = 1;
         argv[--argc] = 0;
+    }
+
+    if (argc >= 2 && !strcmp(argv[1], "dirs")) {
+        printf("%-12s %s\n", "actor", "silo");
+        for (int n = 0;; n++) {
+            memset(&m, 0, sizeof m);
+            m.tag = DIR_LIST;
+            m.data[0] = n;
+            if (rpc(GDIR, &m) < 0) { printf("actors: sin directorio\n"); return 1; }
+            char name[33];
+            if (get_bytes(&m, name) == 0) break;
+            printf("%-12s %llu\n", name, m.data[0]);
+        }
+        return 0;
     }
 
     if (argc >= 2 && !strcmp(argv[1], "list")) {
@@ -78,6 +111,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 4 && !strcmp(argv[1], "call")) {
+        dir_route(argv[2], 0);
         m.tag = SILO_CALL;
         m.data[0] = strtoull(argv[3], 0, 10);
         put_bytes(&m, argv[2], strlen(argv[2]));
@@ -92,6 +126,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 4 && !strcmp(argv[1], "migrate")) {
+        dir_route(argv[2], 0); /* el origen lo dice el directorio */
         m.tag = SILO_MIG;
         m.data[0] = atoi(argv[3]);
         put_bytes(&m, argv[2], strlen(argv[2]));
@@ -104,6 +139,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 4 && !strcmp(argv[1], "cast")) {
+        dir_route(argv[2], 0);
         m.tag = SILO_CAST;
         m.data[0] = strtoull(argv[3], 0, 10);
         put_bytes(&m, argv[2], strlen(argv[2]));
@@ -117,6 +153,8 @@ int main(int argc, char **argv) {
 
     if (argc >= 4 && (!strcmp(argv[1], "link") || !strcmp(argv[1], "monitor"))) {
         int mon = argv[1][0] == 'm';
+        dir_route(argv[2], 0);       /* a: donde viva (o donde caiga) */
+        dir_route(argv[3], SILO);    /* b: colocalizado con a si es nuevo */
         char pair[32];
         snprintf(pair, sizeof pair, "%s %s", argv[2], argv[3]);
         m.tag = mon ? SILO_MON : SILO_LINK;
@@ -131,7 +169,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("uso: actors list|call|cast|link|monitor|migrate <n> <silo> [@silo]\n");
+    printf("uso: actors list|dirs|call|cast|link|monitor|migrate ... [@silo]\n");
+    printf("     sin @silo, el directorio de grains decide (cap. 31)\n");
     printf("     cast ping-X N: peloteo asincrono ping/pong por buzones\n");
     printf("clases: echo-*  count-*  boom-* (explota cada 3a llamada)\n");
     return 1;
