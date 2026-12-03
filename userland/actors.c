@@ -18,6 +18,7 @@
 #define SILO_CALL  0x50
 #define SILO_LIST  0x52
 #define SILO_LINK  0x54
+#define SILO_MON   0x56
 
 struct kmsg {
     unsigned from, tag;
@@ -50,7 +51,7 @@ int main(int argc, char **argv) {
 
     if (argc >= 2 && !strcmp(argv[1], "list")) {
         static const char *status[] = { "activo", "dormido", "abandonado" };
-        printf("%-12s %-10s %8s %10s\n", "actor", "estado", "msgs", "reinicios");
+        printf("%-12s %-10s %6s %9s %7s\n", "actor", "estado", "msgs", "reinicios", "eventos");
         for (int n = 0; ; n++) {
             memset(&m, 0, sizeof m);
             m.tag = SILO_LIST;
@@ -59,9 +60,11 @@ int main(int argc, char **argv) {
             char name[33];
             if (get_bytes(&m, name) == 0) break;
             unsigned st = m.data[0] >> 60;
-            printf("%-12s %-10s %8llu %10llu\n", name,
+            printf("%-12s %-10s %6llu %9llu %7llu\n", name,
                    status[st > 2 ? 2 : st],
-                   m.data[0] & 0xffffffffu, (m.data[0] >> 32) & 0xfffffffu);
+                   m.data[0] & 0xffffffffu,
+                   (m.data[0] >> 32) & 0xffffu,
+                   (m.data[0] >> 48) & 0xfffu);
         }
         return 0;
     }
@@ -80,20 +83,23 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (argc >= 4 && !strcmp(argv[1], "link")) {
+    if (argc >= 4 && (!strcmp(argv[1], "link") || !strcmp(argv[1], "monitor"))) {
+        int mon = argv[1][0] == 'm';
         char pair[32];
         snprintf(pair, sizeof pair, "%s %s", argv[2], argv[3]);
-        m.tag = SILO_LINK;
+        m.tag = mon ? SILO_MON : SILO_LINK;
         put_bytes(&m, pair, strlen(pair));
         if (silo_rpc(&m) < 0) { printf("actors: sin silo\n"); return 1; }
         if ((long long)m.data[0] < 0)
-            printf("actors: no pude enlazar (%lld)\n", (long long)m.data[0]);
+            printf("actors: fallo (%lld)\n", (long long)m.data[0]);
+        else if (mon)
+            printf("%s vigila a %s (monitor: se entera sin morir)\n", argv[2], argv[3]);
         else
             printf("%s y %s comparten destino (link)\n", argv[2], argv[3]);
         return 0;
     }
 
-    printf("uso: actors list | actors call <nombre> <n> | actors link <a> <b>\n");
+    printf("uso: actors list | call <nombre> <n> | link <a> <b> | monitor <vigia> <objetivo>\n");
     printf("clases: echo-*  count-*  boom-* (explota cada 3a llamada)\n");
     return 1;
 }

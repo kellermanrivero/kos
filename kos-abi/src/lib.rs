@@ -273,13 +273,19 @@ pub mod tag {
     pub const SILO_CALL_R: u32 = 0x51;
     /// Censo: data[0] = índice n. → nombre inline (len 0 = no hay más),
     /// data[0] = [63:60] estado (0 activo, 1 dormido en el almacén,
-    /// 2 abandonado) | [59:32] reinicios | [31:0] mensajes.
+    /// 2 abandonado) | [59:48] eventos de monitor | [47:32] reinicios |
+    /// [31:0] mensajes.
     pub const SILO_LIST: u32 = 0x52;
     pub const SILO_LIST_R: u32 = 0x53;
     /// Enlazar dos actores (Erlang): bytes = "a b". Si uno se estrella,
     /// el otro cae con él. → SILO_LINK_R: data[0] = 0 o -errno.
     pub const SILO_LINK: u32 = 0x54;
     pub const SILO_LINK_R: u32 = 0x55;
+    /// Monitorizar (cap. 23): bytes = "vigía objetivo". Cuando el
+    /// objetivo caiga, el vigía se entera (su contador de eventos sube)
+    /// SIN morir. → SILO_MONITOR_R: data[0] = 0 o -errno.
+    pub const SILO_MONITOR: u32 = 0x56;
+    pub const SILO_MONITOR_R: u32 = 0x57;
 
     // --- VFS ⇄ sistemas de archivos (ramfs, ext2) -------------------------
     /// Resolver ruta (bytes inline) → data[0]=id de nodo o -errno,

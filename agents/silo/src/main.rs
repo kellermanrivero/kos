@@ -26,7 +26,7 @@
 #![no_std]
 #![no_main]
 
-use kos_abi::{tag, user, Message, ANY};
+use kos_abi::{agents, tag, user, Message, ANY};
 
 const MAX_ACTORS: usize = 32;
 const MAX_ACTIVE: usize = 4;
@@ -40,6 +40,8 @@ struct Actor {
     state: u64,
     msgs: u64,
     restarts: u64,
+    /// Avisos de monitor recibidos (muertes ajenas presenciadas).
+    events: u64,
     /// La fila existe (el "almacén": el estado sobrevive aquí).
     exists: bool,
     /// Materializado ahora mismo (cuenta contra MAX_ACTIVE).
@@ -56,6 +58,7 @@ const NONE: Actor = Actor {
     state: 0,
     msgs: 0,
     restarts: 0,
+    events: 0,
     exists: false,
     active: false,
     abandoned: false,
@@ -63,6 +66,8 @@ const NONE: Actor = Actor {
 };
 static mut ACTORS: [Actor; MAX_ACTORS] = [NONE; MAX_ACTORS];
 static mut LINKS: [Option<(usize, usize)>; MAX_LINKS] = [None; MAX_LINKS];
+/// Monitores (direccionales): (vigía, objetivo).
+static mut MONITORS: [Option<(usize, usize)>; MAX_LINKS] = [None; MAX_LINKS];
 static mut CLOCK: u64 = 0;
 
 fn actors() -> &'static mut [Actor; MAX_ACTORS] {
@@ -70,6 +75,9 @@ fn actors() -> &'static mut [Actor; MAX_ACTORS] {
 }
 fn links() -> &'static mut [Option<(usize, usize)>; MAX_LINKS] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINKS) }
+}
+fn monitors() -> &'static mut [Option<(usize, usize)>; MAX_LINKS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(MONITORS) }
 }
 fn tick() -> u64 {
     unsafe {
@@ -96,6 +104,124 @@ fn behave(name: &[u8], state: u64, arg: u64) -> Result<(u64, u64), ()> {
         }
     } else {
         Ok((state, u64::MAX)) // clase desconocida: actor /dev/null
+    }
+}
+
+// ---------------------------------------- el almacén externo (cap. 23) --
+//
+// El sueño Orleans, cumplido con la escritura del cap. 21: el estado de
+// cada actor vive en /disk/silo.store, un registro de 48 bytes por fila.
+// Cada mutación persiste SU registro (SEEK + WRITE por el VFS, como un
+// proceso cualquiera: el silo también es solo un agente), y al arrancar
+// se carga el censo entero con un READ_BIG. Un actor sobrevive así no
+// solo a su desactivación — sobrevive al APAGADO DE LA MÁQUINA.
+
+const REC: usize = 48;
+
+static mut STORE_FD: i64 = -2; // -2 = sin intentar, -1 = sin almacén
+
+fn vfs_call(m: &Message) -> Option<Message> {
+    let mut r = Message::new(0);
+    (user::call(agents::VFS, m, &mut r) >= 0).then_some(r)
+}
+
+fn store_save(i: usize) {
+    let fd = unsafe { core::ptr::addr_of!(STORE_FD).read() };
+    if fd < 0 {
+        return;
+    }
+    let a = &actors()[i];
+    let mut rec = [0u8; REC];
+    rec[..16].copy_from_slice(&a.name);
+    rec[16] = a.name_len as u8;
+    rec[17] = a.abandoned as u8;
+    rec[24..32].copy_from_slice(&a.state.to_le_bytes());
+    rec[32..40].copy_from_slice(&a.msgs.to_le_bytes());
+    rec[40..48].copy_from_slice(&a.restarts.to_le_bytes());
+    // SEEK al registro y dos trozos de 24 bytes (caben inline).
+    let mut s = Message::new(tag::SEEK);
+    s.data[0] = fd as u64;
+    s.data[1] = (i * REC) as u64;
+    s.data[2] = 0;
+    if vfs_call(&s).is_none() {
+        return;
+    }
+    for half in 0..2 {
+        let mut w = Message::new(tag::WRITE);
+        w.data[0] = fd as u64;
+        w.put_bytes(&rec[half * 24..half * 24 + 24]);
+        if vfs_call(&w).map(|r| r.data[0] as i64).unwrap_or(-1) <= 0 {
+            return;
+        }
+    }
+}
+
+/// Primer contacto: abrir (o crear) el almacén y resucitar el censo.
+fn store_init() {
+    let tried = unsafe { core::ptr::addr_of!(STORE_FD).read() };
+    if tried != -2 {
+        return;
+    }
+    let mut open = Message::new(tag::OPEN);
+    open.data[0] = 0x40; // O_CREAT: la primera vez también cuenta
+    open.put_bytes(b"/disk/silo.store");
+    let fd = match vfs_call(&open) {
+        Some(r) => r.data[0] as i64,
+        None => -1,
+    };
+    unsafe { core::ptr::addr_of_mut!(STORE_FD).write(fd) };
+    if fd < 0 {
+        user::debug_print("[silo] sin almacen (no hay disco): actores efimeros\n");
+        return;
+    }
+    // Cargar todo el censo de una vez, por grant.
+    let mut buf = [0u8; MAX_ACTORS * REC];
+    let gid = user::grant(agents::VFS, buf.as_mut_ptr() as u64, buf.len() as u64, true);
+    if gid >= 0 {
+        let mut rd = Message::new(tag::READ_BIG);
+        rd.data[0] = fd as u64;
+        rd.data[1] = buf.len() as u64;
+        rd.data[2] = gid as u64;
+        let n = vfs_call(&rd).map(|r| r.data[0] as i64).unwrap_or(0).max(0) as usize;
+        user::grant_revoke(gid as u32);
+        let mut vivos = 0;
+        for i in 0..(n / REC) {
+            let rec = &buf[i * REC..(i + 1) * REC];
+            if rec[16] == 0 {
+                continue;
+            }
+            let mut a = NONE;
+            a.name.copy_from_slice(&rec[..16]);
+            a.name_len = (rec[16] as usize).min(16);
+            a.abandoned = rec[17] != 0;
+            a.state = u64::from_le_bytes(rec[24..32].try_into().unwrap());
+            a.msgs = u64::from_le_bytes(rec[32..40].try_into().unwrap());
+            a.restarts = u64::from_le_bytes(rec[40..48].try_into().unwrap());
+            a.exists = true;
+            a.active = false; // todos despiertan dormidos: activación virtual
+            actors()[i] = a;
+            vivos += 1;
+        }
+        if vivos > 0 {
+            user::debug_print("[silo] censo resucitado del almacen de disco\n");
+        }
+    }
+    // Volver el cursor al principio para futuros SEEK absolutos.
+    let mut s = Message::new(tag::SEEK);
+    s.data[0] = fd as u64;
+    let _ = vfs_call(&s);
+}
+
+/// Los monitores del caído se enteran — sin morir (a diferencia del link).
+fn notify_monitors(crashed: usize) {
+    for m in monitors().iter() {
+        if let Some((watcher, target)) = *m {
+            if target == crashed && actors()[watcher].exists {
+                actors()[watcher].events += 1;
+                store_save(watcher);
+                user::debug_print("[silo] monitor avisado: presencio una caida\n");
+            }
+        }
     }
 }
 
@@ -147,6 +273,7 @@ fn activate(name: &[u8]) -> Option<usize> {
     a.exists = true;
     a.active = true;
     actors()[slot] = a;
+    store_save(slot);
     user::debug_print("[silo] actor activado\n");
     Some(slot)
 }
@@ -182,6 +309,8 @@ fn propagate_links(crashed: usize) {
             if actors()[other].exists && !actors()[other].abandoned {
                 user::debug_print("[silo] link: la caida arrastra al actor enlazado\n");
                 supervise_crash(other);
+                notify_monitors(other);
+                store_save(other);
             }
         }
     }
@@ -201,6 +330,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
 
         match msg.tag {
             tag::SILO_CALL => {
+                store_init();
                 let mut name = [0u8; 32];
                 let nlen = msg.get_bytes(&mut name);
                 reply.tag = tag::SILO_CALL_R;
@@ -218,10 +348,13 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                             Ok((state, result)) => {
                                 a.state = state;
                                 reply.data[0] = result;
+                                store_save(i); // verdad = el almacén
                             }
                             Err(()) => {
                                 let abandoned = supervise_crash(i);
+                                store_save(i);
                                 propagate_links(i);
+                                notify_monitors(i);
                                 reply.data[0] = 0;
                                 reply.data[1] = if abandoned { 2 } else { 1 };
                             }
@@ -231,11 +364,16 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 }
             }
 
-            tag::SILO_LINK => {
-                // bytes = "a b": enlazar dos actores (activándolos si toca).
+            tag::SILO_LINK | tag::SILO_MONITOR => {
+                store_init();
+                // bytes = "a b": enlazar/monitorizar (activando si toca).
                 let mut buf = [0u8; 32];
                 let len = msg.get_bytes(&mut buf);
-                reply.tag = tag::SILO_LINK_R;
+                reply.tag = if msg.tag == tag::SILO_LINK {
+                    tag::SILO_LINK_R
+                } else {
+                    tag::SILO_MONITOR_R
+                };
                 let mut parts = buf[..len].split(|&b| b == b' ');
                 let (a, b) = (parts.next().unwrap_or(&[]), parts.next().unwrap_or(&[]));
                 reply.data[0] = (|| -> i64 {
@@ -245,29 +383,31 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     let (Some(i), Some(j)) = (activate(a), activate(b)) else {
                         return -28; // ENOSPC: silo lleno
                     };
-                    let Some(slot) = links().iter().position(|l| l.is_none()) else {
+                    let table = if msg.tag == tag::SILO_LINK { links() } else { monitors() };
+                    let Some(slot) = table.iter().position(|l| l.is_none()) else {
                         return -28;
                     };
-                    links()[slot] = Some((i, j));
+                    table[slot] = Some((i, j));
                     0
                 })() as u64;
             }
 
             tag::SILO_LIST => {
+                store_init();
                 let n = msg.data[0] as usize;
                 reply.tag = tag::SILO_LIST_R;
-                let found = actors()
-                    .iter()
-                    .filter(|a| a.exists)
-                    .nth(n)
-                    .map(|a| (a.name, a.name_len, a.msgs, a.restarts, a.active, a.abandoned));
-                if let Some((name, len, msgs, restarts, active, abandoned)) = found {
+                let found = actors().iter().filter(|a| a.exists).nth(n).map(|a| {
+                    (a.name, a.name_len, a.msgs, a.restarts, a.events, a.active, a.abandoned)
+                });
+                if let Some((name, len, msgs, restarts, events, active, abandoned)) = found {
                     reply.put_bytes(&name[..len]);
-                    // data[2..6] es la carga: todo lo demás, empaquetado en
-                    // data[0]: [63:60]=estado, [59:32]=reinicios, [31:0]=msgs.
+                    // data[2..6] es la carga: lo demás, empaquetado en data[0]:
+                    // [63:60]=estado, [59:48]=eventos, [47:32]=reinicios,
+                    // [31:0]=msgs.
                     let status: u64 = if abandoned { 2 } else if active { 0 } else { 1 };
                     reply.data[0] = (status << 60)
-                        | ((restarts & 0x0fff_ffff) << 32)
+                        | ((events & 0xfff) << 48)
+                        | ((restarts & 0xffff) << 32)
                         | (msgs & 0xffff_ffff);
                 } else {
                     reply.put_bytes(&[]);

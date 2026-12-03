@@ -25,5 +25,6 @@
 - [EINTR: interrumpir sin dejar fantasmas](cap20-eintr.md)
 - [La escritura: el disco deja de ser un museo](cap21-la-escritura.md)
 - [TCP: el apretón de manos con el mundo](cap22-tcp.md)
+- [Actores inmortales: monitores y el almacén de disco](cap23-actores-inmortales.md)
 
 [Epílogo](epilogo.md)
