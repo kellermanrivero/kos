@@ -28,5 +28,6 @@
 - [Actores inmortales: monitores y el almacén de disco](cap23-actores-inmortales.md)
 - [Grano fino: desmontar el candado... y medir](cap24-grano-fino.md)
 - [SA_RESTART: la syscall que se niega a morir](cap25-sa-restart.md)
+- [rm y mkdir: nacer y morir en el árbol](cap26-rm-y-mkdir.md)
 
 [Epílogo](epilogo.md)

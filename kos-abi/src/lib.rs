@@ -171,6 +171,13 @@ pub mod tag {
     pub const SEEK: u32 = 0x7a;
     pub const SEEK_R: u32 = 0x7b;
 
+    // --- unlink / mkdir (cap. 26) ------------------------------------------
+    /// bytes = ruta (el VFS resuelve el cwd y enruta al FS).
+    pub const UNLINK: u32 = 0x7c;
+    pub const UNLINK_R: u32 = 0x7d;
+    pub const MKDIR: u32 = 0x7e;
+    pub const MKDIR_R: u32 = 0x7f;
+
     // --- Cancelación de RPCs (cap. 20, EINTR) -----------------------------
     /// "Olvida lo que te pedí": una señal interrumpió al remitente a
     /// mitad de un RPC. El servidor purga lo aparcado del remitente y
@@ -314,6 +321,12 @@ pub mod tag {
     /// data[3]=grant id (solo-lectura). → data[0]=n o -errno.
     pub const FWRITE_BIG: u32 = 0x9a;
     pub const FWRITE_BIG_R: u32 = 0x9b;
+    /// Borrar un archivo (cap. 26): bytes=ruta. → data[0]=0 o -errno.
+    pub const FUNLINK: u32 = 0x2c;
+    pub const FUNLINK_R: u32 = 0x2d;
+    /// Crear un directorio (cap. 26): bytes=ruta. → data[0]=0 o -errno.
+    pub const FMKDIR: u32 = 0x2e;
+    pub const FMKDIR_R: u32 = 0x2f;
 }
 
 impl Message {

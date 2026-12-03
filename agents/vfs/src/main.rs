@@ -758,6 +758,27 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.data[0] = do_open(from, &msg) as u64;
             }
 
+            // ---- unlink / mkdir (cap. 26): resolver y delegar ------------
+            tag::UNLINK | tag::MKDIR => {
+                let is_unlink = msg.tag == tag::UNLINK;
+                reply.tag = if is_unlink { tag::UNLINK_R } else { tag::MKDIR_R };
+                let mut path = [0u8; 32];
+                let len = msg.get_bytes(&mut path);
+                reply.data[0] = (match resolve_path(from, &path[..len]) {
+                    None => ENAMETOOLONG,
+                    Some((abs, alen)) => {
+                        let (fs, sub) = route(&abs[..alen]);
+                        let mut fwd =
+                            Message::new(if is_unlink { tag::FUNLINK } else { tag::FMKDIR });
+                        fwd.put_bytes(sub);
+                        match fs_call(fs, &fwd) {
+                            Some(r) => r.data[0] as i64,
+                            None => EIO,
+                        }
+                    }
+                }) as u64;
+            }
+
             // ---- directorio actual (cap. 16) -----------------------------
             tag::CHDIR => {
                 reply.tag = tag::CHDIR_R;

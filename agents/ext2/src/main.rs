@@ -392,16 +392,20 @@ impl Fs {
             return None;
         }
 
-        // Insertar la entrada en el directorio: buscar una con holgura
-        // (rec_len > lo que de verdad usa) y partirla en dos.
+        self.insert_dirent(&dinode, name, ino, 1).then_some(ino)
+    }
+
+    /// Inserta una entrada en un directorio: busca una con holgura
+    /// (rec_len > lo que de verdad usa) y la parte en dos.
+    fn insert_dirent(&self, dinode: &[u8; 128], name: &str, ino: u64, ftype: u8) -> bool {
         let need = 8 + ((name.len() + 3) & !3);
-        let dsize = u32le(&dinode, 4) as u64;
+        let dsize = u32le(dinode, 4) as u64;
         let mut bn = 0u64;
         while bn * BS < dsize {
-            let b = self.file_block(&dinode, bn)?;
+            let Some(b) = self.file_block(dinode, bn) else { return false };
             let mut placed = false;
             {
-                let line = cache(b)?;
+                let Some(line) = cache(b) else { return false };
                 let mut off = 0usize;
                 while off + 8 <= BS as usize {
                     let e_ino = u32le(line, off);
@@ -424,7 +428,7 @@ impl Fs {
                         line[new_off + 4..new_off + 6]
                             .copy_from_slice(&(new_rec as u16).to_le_bytes());
                         line[new_off + 6] = name.len() as u8;
-                        line[new_off + 7] = 1; // EXT2_FT_REG_FILE
+                        line[new_off + 7] = ftype;
                         line[new_off + 8..new_off + 8 + name.len()]
                             .copy_from_slice(name.as_bytes());
                         placed = true;
@@ -434,11 +438,194 @@ impl Fs {
                 }
             }
             if placed {
-                return cache_flush(b).then_some(ino);
+                return cache_flush(b);
             }
             bn += 1;
         }
-        None // directorio sin hueco
+        false // directorio sin hueco
+    }
+
+    /// Devuelve un inodo al bitmap.
+    fn free_inode(&self, ino: u64) -> Option<()> {
+        let mut gd = [0u8; 32];
+        disk_read(self.gd_off, &mut gd).then_some(())?;
+        let bitmap_blk = u32le(&gd, 4) as u64;
+        let bit = (ino - 1) as usize;
+        {
+            let line = cache(bitmap_blk)?;
+            line[bit / 8] &= !(1 << (bit % 8));
+        }
+        cache_flush(bitmap_blk).then_some(())?;
+        self.adjust_free(false, 1)
+    }
+
+    /// Ajusta el contador de directorios del grupo (bg_used_dirs_count).
+    fn adjust_dirs(&self, delta: i32) -> Option<()> {
+        let gd_blk = self.gd_off / BS;
+        let o = (self.gd_off % BS) as usize + 16;
+        {
+            let line = cache(gd_blk)?;
+            let v = (u16le(line, o) as i32 + delta) as u16;
+            line[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        cache_flush(gd_blk).then_some(())
+    }
+
+    /// unlink: quitar el dirent, descontar el link y, si era el último,
+    /// devolver bloques e inodo — con el dtime puesto, que e2fsck
+    /// denuncia los cadáveres sin partida de defunción.
+    fn unlink(&self, path: &str) -> i64 {
+        let (dir, name) = match path.rfind('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => ("", path),
+        };
+        let Some((dino, _, true)) = self.lookup(dir) else { return ENOENT };
+        let Some(dinode) = self.inode(dino) else { return EIO };
+
+        // Localizar la entrada y su predecesora EN EL MISMO BLOQUE: el
+        // borrado clásico de ext2 es fundir rec_len con la anterior.
+        let dsize = u32le(&dinode, 4) as u64;
+        let mut bn = 0u64;
+        while bn * BS < dsize {
+            let Some(b) = self.file_block(&dinode, bn) else { return ENOENT };
+            let mut victim: Option<u64> = None;
+            {
+                let Some(line) = cache(b) else { return EIO };
+                let mut off = 0usize;
+                let mut prev: Option<usize> = None;
+                while off + 8 <= BS as usize {
+                    let e_ino = u32le(line, off);
+                    let rec = u16le(line, off + 4) as usize;
+                    if rec < 8 {
+                        break;
+                    }
+                    let nl = line[off + 6] as usize;
+                    if e_ino != 0 && &line[off + 8..off + 8 + nl] == name.as_bytes() {
+                        if line[off + 7] == 2 {
+                            return -21; // EISDIR: rmdir es otro oficio
+                        }
+                        victim = Some(e_ino as u64);
+                        match prev {
+                            Some(p) => {
+                                // La anterior se traga el hueco entero.
+                                // (p+4: el rec_len; p a secas es el INODO —
+                                // la cicatriz de este capítulo.)
+                                let prec = u16le(line, p + 4) as usize + rec;
+                                line[p + 4..p + 6]
+                                    .copy_from_slice(&(prec as u16).to_le_bytes());
+                            }
+                            None => {
+                                // Primera del bloque: queda vacía (ino=0).
+                                line[off..off + 4].fill(0);
+                            }
+                        }
+                        break;
+                    }
+                    if e_ino != 0 {
+                        prev = Some(off);
+                    }
+                    off += rec;
+                }
+            }
+            if let Some(vino) = victim {
+                if !cache_flush(b) {
+                    return EIO;
+                }
+                let Some(mut node) = self.inode(vino) else { return EIO };
+                let links = u16le(&node, 26).saturating_sub(1);
+                node[26..28].copy_from_slice(&links.to_le_bytes());
+                if links > 0 {
+                    return if self.inode_write(vino, &node) { 0 } else { EIO };
+                }
+                // Último link: bloques fuera, inodo a la fosa con dtime.
+                if !self.truncate(vino) {
+                    return EIO;
+                }
+                let mut tomb = [0u8; 128];
+                // dtime debe parecer una FECHA: e2fsck interpreta los
+                // valores pequeños como punteros de la lista de huérfanos.
+                tomb[20..24].copy_from_slice(&1_764_720_000u32.to_le_bytes()); // i_dtime
+                if !self.inode_write(vino, &tomb) {
+                    return EIO;
+                }
+                if self.free_inode(vino).is_none() {
+                    return EIO;
+                }
+                return 0;
+            }
+            bn += 1;
+        }
+        ENOENT
+    }
+
+    /// mkdir: un inodo de directorio con su bloque de "." y "..", el
+    /// dirent en el padre, el link extra del padre (por el "..") y el
+    /// contador de directorios del grupo. Cinco escrituras, cero perdón.
+    fn mkdir(&self, path: &str) -> i64 {
+        let (dir, name) = match path.rfind('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => ("", path),
+        };
+        if name.is_empty() || name.len() > 30 {
+            return -22; // EINVAL
+        }
+        let Some((dino, _, true)) = self.lookup(dir) else { return ENOENT };
+        if self.lookup(path).is_some() {
+            return -17; // EEXIST
+        }
+        let Some(dinode) = self.inode(dino) else { return EIO };
+        let Some(ino) = self.alloc_inode() else { return ENOSPC };
+        let Some(blk) = self.alloc_block() else {
+            let _ = self.free_inode(ino);
+            return ENOSPC;
+        };
+
+        // El inodo del directorio nuevo: 0755, 2 links (él y su ".").
+        let mut node = [0u8; 128];
+        node[0..2].copy_from_slice(&0o040755u16.to_le_bytes());
+        node[4..8].copy_from_slice(&(BS as u32).to_le_bytes()); // i_size
+        node[26..28].copy_from_slice(&2u16.to_le_bytes());
+        node[28..32].copy_from_slice(&2u32.to_le_bytes()); // i_blocks (sectores)
+        node[40..44].copy_from_slice(&(blk as u32).to_le_bytes());
+        if !self.inode_write(ino, &node) {
+            return EIO;
+        }
+
+        // Su bloque: "." (12 bytes) y ".." (el resto de los 1024).
+        {
+            let Some(line) = cache(blk) else { return EIO };
+            line[0..4].copy_from_slice(&(ino as u32).to_le_bytes());
+            line[4..6].copy_from_slice(&12u16.to_le_bytes());
+            line[6] = 1;
+            line[7] = 2;
+            line[8] = b'.';
+            line[12..16].copy_from_slice(&(dino as u32).to_le_bytes());
+            line[16..18].copy_from_slice(&((BS - 12) as u16).to_le_bytes());
+            line[18] = 2;
+            line[19] = 2;
+            line[20] = b'.';
+            line[21] = b'.';
+        }
+        if !cache_flush(blk) {
+            return EIO;
+        }
+
+        if !self.insert_dirent(&dinode, name, ino, 2) {
+            let _ = self.free_block(blk);
+            let _ = self.free_inode(ino);
+            return ENOSPC;
+        }
+        // El ".." del hijo es un link más hacia el padre.
+        let Some(mut pnode) = self.inode(dino) else { return EIO };
+        let plinks = u16le(&pnode, 26) + 1;
+        pnode[26..28].copy_from_slice(&plinks.to_le_bytes());
+        if !self.inode_write(dino, &pnode) {
+            return EIO;
+        }
+        if self.adjust_dirs(1).is_none() {
+            return EIO;
+        }
+        0
     }
 
     /// El read grande: reexporta el grant (del VFS) al blk... desde el
@@ -661,6 +848,24 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.data[0] = (match fs.inode(ino) {
                     Some(inode) => fs.read_big(&inode, off, max, from, gid),
                     None => EIO,
+                }) as u64;
+            }
+            tag::FUNLINK => {
+                let mut buf = [0u8; 32];
+                let len = msg.get_bytes(&mut buf);
+                reply.tag = tag::FUNLINK_R;
+                reply.data[0] = (match core::str::from_utf8(&buf[..len]) {
+                    Ok(p) => fs.unlink(p),
+                    Err(_) => -22,
+                }) as u64;
+            }
+            tag::FMKDIR => {
+                let mut buf = [0u8; 32];
+                let len = msg.get_bytes(&mut buf);
+                reply.tag = tag::FMKDIR_R;
+                reply.data[0] = (match core::str::from_utf8(&buf[..len]) {
+                    Ok(p) => fs.mkdir(p),
+                    Err(_) => -22,
                 }) as u64;
             }
             tag::FREADDIR => {

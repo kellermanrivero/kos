@@ -18,6 +18,8 @@ const SYS_CHDIR: u64 = 49;
 const SYS_DUP3: u64 = 24;
 const SYS_IOCTL: u64 = 29;
 const SYS_PIPE2: u64 = 59;
+const SYS_MKDIRAT: u64 = 34;
+const SYS_UNLINKAT: u64 = 35;
 const SYS_FACCESSAT: u64 = 48;
 const SYS_OPENAT: u64 = 56;
 const SYS_LSEEK: u64 = 62;
@@ -105,6 +107,8 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
         SYS_OPENAT => sys_openat(a1, a2),
         SYS_LSEEK => sys_lseek(a0, a1, a2),
         SYS_CHDIR => sys_chdir(a0),
+        SYS_MKDIRAT => sys_path_op(a1, tag::MKDIR),
+        SYS_UNLINKAT => sys_path_op(a1, tag::UNLINK),
         SYS_GETCWD => sys_getcwd(a0, a1),
         SYS_CLOSE => sys_close(a0),
         SYS_READ => sys_read(a0, a1, a2 as usize),
@@ -365,6 +369,17 @@ fn sys_lseek(fd: u64, off: u64, whence: u64) -> i64 {
     msg.data[0] = fd;
     msg.data[1] = off;
     msg.data[2] = whence;
+    vfs_rpc(msg).data[0] as i64
+}
+
+/// mkdirat/unlinkat: una ruta y un verbo; el VFS hace el resto (cap. 26).
+fn sys_path_op(path_va: u64, op: u32) -> i64 {
+    let (buf, len) = match read_cstr(path_va) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut msg = Message::new(op);
+    msg.put_bytes(&buf[..len]);
     vfs_rpc(msg).data[0] as i64
 }
 
