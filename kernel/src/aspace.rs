@@ -34,6 +34,11 @@ const PTE_COW: u64 = 1 << 55; // página escribible disfrazada de RO por fork
 /// Máscara de la dirección física dentro de un descriptor.
 const PA_MASK: u64 = 0x0000_ffff_ffff_f000;
 
+/// La "sigpage": una página global, compartida por TODOS los procesos
+/// POSIX, con el trampolín de retorno de señal (cap. 14). No pertenece a
+/// ningún dominio: duplicate() la mapea sin contabilizarla.
+pub const SIGPAGE_VA: u64 = 0x7000_0000;
+
 /// Permisos de alto nivel para `map`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Perms {
@@ -199,6 +204,13 @@ impl AddrSpace {
             let entry = unsafe { entry_ptr.read() };
             if entry & PTE_ATTR_NORMAL == 0 {
                 // Ventanas MMIO (solo agentes privilegiados): no se heredan.
+                return;
+            }
+            if va == SIGPAGE_VA {
+                // Página del kernel (trampolín de señales): se hereda el
+                // mapeo tal cual, sin dueños ni contabilidad.
+                let slot = child.walk(va);
+                unsafe { slot.write(entry) };
                 return;
             }
             let pa = entry & PA_MASK;

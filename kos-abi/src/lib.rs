@@ -65,6 +65,9 @@ pub mod sys {
     /// mem_info() → nº de marcos físicos libres. Instrumentación para la
     /// demo de copy-on-write (cap. 12): medir cuánto cuesta un fork.
     pub const MEM_INFO: u64 = 0x1030;
+    /// sig_post(slot, señal): encender una señal POSIX en otro agente.
+    /// Solo privilegiados — lo usa el PEA para repartir el Ctrl-C.
+    pub const SIG_POST: u64 = 0x1040;
     /// putc de depuración (se irá cuando exista el agente tty).
     pub const DEBUG_PUTC: u64 = 1000;
     /// exit(code) — número de Linux, compartido con el puente POSIX.
@@ -134,6 +137,14 @@ pub mod tag {
     /// Aviso del puente al morir un proceso: cerrar todos los descriptores
     /// del remitente. Sin respuesta.
     pub const FD_EXIT: u32 = 0x65;
+
+    // --- Señales (cap. 14) ------------------------------------------------
+    /// El tty vio un Ctrl-C: que el PEA decida quién es el primer plano
+    /// y le reparta el SIGINT. Sin respuesta.
+    pub const TTY_INT: u32 = 0x70;
+    /// Del VFS al tty: el agente data[0] murió — olvida sus READ
+    /// pendientes, o un fantasma se comerá la próxima línea tecleada.
+    pub const TTY_CANCEL: u32 = 0x71;
 
     // --- Emulación POSIX (el puente ⇄ PEA) --------------------------------
     /// "He tenido un hijo": data[0] = id del hijo. Sin respuesta.

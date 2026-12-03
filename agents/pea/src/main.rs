@@ -165,6 +165,25 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 }
             },
 
+            // El tty vio un Ctrl-C: repartir SIGINT al "primer plano".
+            // Grupos de proceso de los pobres: son primer plano los hijos
+            // de un waiter cuyo propio padre también espera (sh esperando
+            // un comando, con init esperando a sh), siempre que no estén
+            // ellos mismos esperando a nadie. Así el Ctrl-C mata al
+            // comando (o a toda la tubería), nunca al shell ni a init.
+            tag::TTY_INT if from == kos_abi::agents::TTY => {
+                for c in 0..MAX {
+                    let p = parent()[c] as usize;
+                    if p == 0 || zombie()[c].is_some() || waiting()[c] {
+                        continue;
+                    }
+                    let gp = parent()[p] as usize;
+                    if waiting()[p] && gp != 0 && waiting()[gp] {
+                        user::sig_post(c as u32, 2); // SIGINT
+                    }
+                }
+            }
+
             tag::PROC_PPID => {
                 let mut r = Message::new(tag::PROC_PPID_R);
                 r.data[0] = parent().get(from as usize).copied().unwrap_or(0) as u64;

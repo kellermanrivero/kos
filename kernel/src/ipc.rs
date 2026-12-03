@@ -98,6 +98,35 @@ pub fn ksend(dst: AgentId, mut msg: Message) -> i64 {
     }
 }
 
+/// Encola un mensaje FIRMADO COMO `src` — solo para el kernel, y solo
+/// para los avisos póstumos de un agente recién ajusticiado (cap. 14):
+/// el muerto ya no puede enviar sus propios FD_EXIT/PROC_EXIT. No
+/// bloquea jamás: con el buzón lleno, el aviso se pierde con un log
+/// (los destinatarios son PEA y VFS, que drenan rápido).
+pub fn ksend_from(src: AgentId, dst: AgentId, mut msg: Message) -> i64 {
+    msg.from = src as u32;
+    let table = agents();
+    let alive = matches!(
+        table.get(dst).and_then(|a| a.as_ref()),
+        Some(a) if a.state != State::Dead
+    );
+    if !alive {
+        return ESRCH;
+    }
+    let dst_agent = table[dst].as_mut().unwrap();
+    if dst_agent.mbox.len() >= MBOX_CAP {
+        println!("[kernel] aviso póstumo de {} perdido (buzón de {} lleno)", src, dst);
+        return -11; // -EAGAIN
+    }
+    dst_agent.mbox.push_back(msg);
+    if let State::RecvBlocked(filter) = dst_agent.state {
+        if filter_accepts(filter, msg.from) {
+            dst_agent.state = State::Ready;
+        }
+    }
+    0
+}
+
 /// receive(filtro, &mut buf): notificaciones primero, luego mensajes.
 pub fn sys_receive(filter: u64, buf_va: u64) -> i64 {
     let m = krecv(filter);

@@ -112,9 +112,11 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
         SYS_SET_TID_ADDRESS => task::current_id() as i64,
         SYS_IOCTL => 0, // "sí, soy una terminal" — suficiente para stdio
         SYS_FCNTL => 0, // F_SETFD y compañía: asentimos
-        134 | 135 => 0, // rt_sigaction/rt_sigprocmask: sin señales aún
-                        // (musl las invoca en cada fork; asentir es seguro
-                        // mientras nadie dependa de recibirlas)
+        129 | 130 => crate::signal::sys_kill(a0, a1), // kill / tkill
+        131 => crate::signal::sys_kill(a1, a2),       // tgkill(tgid, tid, sig)
+        134 => crate::signal::sys_sigaction(a0, a1, a2), // rt_sigaction
+        135 => 0, // rt_sigprocmask: sin máscaras (todas desbloqueadas)
+        139 => crate::signal::sys_sigreturn(frame),   // rt_sigreturn
         SYS_MPROTECT => 0, // los permisos ya son razonables
         SYS_MUNMAP => 0, // de momento, fugar es un plan válido
         SYS_BRK => sys_brk(a0),
@@ -139,6 +141,14 @@ pub fn notify_exit(code: u64) {
     msg.data[0] = code;
     let _ = ipc::ksend(agents::PEA as usize, msg);
     let _ = ipc::ksend(agents::VFS as usize, Message::new(tag::FD_EXIT));
+}
+
+/// Versiones públicas de las copias usuario⇄kernel (las usa signal.rs).
+pub fn copy_from_user_pub(va: u64, buf: &mut [u8]) -> bool {
+    copy_from_user(va, buf)
+}
+pub fn copy_to_user_pub(va: u64, data: &[u8]) {
+    copy_to_user(va, data)
 }
 
 /// Lee bytes del espacio del agente actual.

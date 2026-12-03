@@ -76,8 +76,13 @@ extern "C" fn trap_handler(frame: &mut TrapFrame, kind: u64) {
             // Si el tick lo pidió, este es el momento de cambiar de agente:
             // su TrapFrame ya está completo en su pila de kernel.
             crate::task::maybe_resched();
+            // Y antes de volver a EL0: ¿señales pendientes? (cap. 14)
+            crate::signal::deliver_pending(frame);
         }
-        K_EL0_SYNC => el0_sync(frame),
+        K_EL0_SYNC => {
+            el0_sync(frame);
+            crate::signal::deliver_pending(frame);
+        }
         K_EL1_SYNC => dump_sync(frame, "EL1"),
         _ => {
             println!("[kernel] *** excepción inesperada, clase {} ***", kind);
@@ -141,6 +146,9 @@ fn syscall(frame: &mut TrapFrame) {
         }
         sys::AGENT_REAP => {
             frame.x[0] = crate::task::sys_reap(frame.x[0]) as u64;
+        }
+        sys::SIG_POST => {
+            frame.x[0] = crate::signal::sys_sig_post(frame.x[0], frame.x[1]) as u64;
         }
         sys::IRQ_SUBSCRIBE => {
             frame.x[0] = crate::ipc::sys_irq_subscribe(frame.x[0]) as u64;

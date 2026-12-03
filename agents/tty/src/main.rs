@@ -92,6 +92,15 @@ fn input_byte(raw: u8) {
     unsafe {
         let e = &mut *core::ptr::addr_of_mut!(EDIT);
         match b {
+            // Ctrl-C: descartar la línea a medias y delegar en el PEA la
+            // pregunta difícil — ¿quién es el primer plano? El tty solo
+            // sabe de teclas; de genealogías sabe el genealogista.
+            0x03 => {
+                write_bytes(b"^C\n");
+                e.1 = 0;
+                let m = Message::new(tag::TTY_INT);
+                user::send(kos_abi::agents::PEA, &m);
+            }
             0x7f | 0x08 => {
                 if e.1 > 0 {
                     e.1 -= 1;
@@ -177,6 +186,19 @@ pub extern "C" fn umain(uart_pa: u64, _x1: u64) -> ! {
                 reply.corr = msg.corr;
                 reply.data[0] = len as u64;
                 user::send(from as u32, &reply);
+            }
+            // Un lector murió: olvidar sus READ, que su línea no se la
+            // coma un fantasma.
+            tag::TTY_CANCEL => {
+                let dead = msg.data[0];
+                unsafe {
+                    let pend = &mut *core::ptr::addr_of_mut!(PENDING);
+                    for slot in pend.iter_mut() {
+                        if matches!(*slot, Some((corr, _)) if corr == dead) {
+                            *slot = None;
+                        }
+                    }
+                }
             }
             tag::READ => {
                 let max = msg.data[2].max(1);

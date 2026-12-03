@@ -55,6 +55,11 @@ pub fn reap(slot: u32) -> i64 {
     syscall3(crate::sys::AGENT_REAP, slot as u64, 0, 0)
 }
 
+/// Enciende una señal POSIX en otro agente (privilegiado; para el PEA).
+pub fn sig_post(slot: u32, sig: u32) -> i64 {
+    syscall3(crate::sys::SIG_POST, slot as u64, sig as u64, 0)
+}
+
 pub fn irq_subscribe(irq: u32) -> i64 {
     syscall3(crate::sys::IRQ_SUBSCRIBE, irq as u64, 0, 0)
 }

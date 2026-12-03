@@ -34,8 +34,9 @@ el libro ya pagó quedan tachadas, con su capítulo:
 2. ~~**Pipes y herencia de descriptores**~~ — pagada en el **capítulo
    13**: tabla de fds por proceso, archivos abiertos con refcount, ring
    buffers con aparcamiento, y el recolector de agentes muertos.
-3. **Señales** — los stubs del cap. 9 esperan ser de verdad; SIGINT desde
-   el tty (Ctrl-C) es el primer premio.
+3. ~~**Señales**~~ — pagada en el **capítulo 14**: handlers con sigpage
+   (el vdso de bolsillo), muerte inmediata por defecto, y el Ctrl-C
+   repartido por el PEA con genealogía. Queda EINTR como ejercicio.
 4. **Transferencia masiva de datos** — sustituir los trozos de 32 bytes
    por páginas compartidas otorgadas (grants a la MINIX): el `cat` de un
    megabyte lo agradecerá. Después, un caché de bloques en ext2, y la
@@ -58,9 +59,10 @@ hundió el IPC a 100 mensajes/s (6), los segmentos ELF que comparten
 página (7), el `.bss` que cayó en una página ejecutable (8), el TLB que
 recuerda el programa anterior tras exec (9), el dispositivo virtio
 escondido en el último slot con su offset dentro de página (10), los
-contadores que pisaron la carga útil del mensaje (11), y el TPIDR_EL0
+contadores que pisaron la carga útil del mensaje (11), el TPIDR_EL0
 sin conmutar que dejó a cada proceso escribiendo su errno en el TLS de
-otro — en silencio durante cinco capítulos (12). Ningún manual los
-cuenta; todos los sistemas reales los tienen.
+otro — en silencio durante cinco capítulos (12), y el READ aparcado de
+un muerto comiéndose la siguiente línea del teclado (14). Ningún manual
+los cuenta; todos los sistemas reales los tienen.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

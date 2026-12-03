@@ -3,7 +3,7 @@ CC      := aarch64-unknown-linux-musl-gcc
 CFLAGS  := -static -no-pie -Os -Wall
 OUT     := build
 
-PROGS   := hello fcat init sh ls cat echo actors cow wc
+PROGS   := hello fcat init sh ls cat echo actors cow wc sigdemo
 
 all: $(PROGS:%=$(OUT)/%)
 

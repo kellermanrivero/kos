@@ -90,7 +90,33 @@ pub fn build_image(elf_bytes: &[u8]) -> Option<(AddrSpace, u64, u64)> {
     }
 
     asp.alloc_map(STACK_TOP - STACK_PAGES * PAGE_SIZE, STACK_PAGES * PAGE_SIZE, Perms::UserData);
+
+    // La sigpage: el trampolín de retorno de señal, idéntico y compartido
+    // para todo el mundo (cap. 14). AArch64 no tiene SA_RESTORER — Linux
+    // pone esto en el vdso; nosotros, en una pagina RO+X de 8 bytes útiles.
+    asp.map(crate::aspace::SIGPAGE_VA, sigpage_pa(), Perms::UserCode);
     Some((asp, elf.entry, image_end))
+}
+
+/// El marco físico (único, global) de la sigpage, creado al primer uso:
+///   mov x8, #139   (rt_sigreturn)
+///   svc #0
+fn sigpage_pa() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static PA: AtomicU64 = AtomicU64::new(0);
+    let mut pa = PA.load(Ordering::Relaxed);
+    if pa == 0 {
+        pa = crate::FRAMES.lock().alloc().expect("sin marco para la sigpage");
+        let p = pa_to_va(pa) as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(p, 0, PAGE_SIZE as usize);
+            // movz x8,#139 = 0xd2801168 ; svc #0 = 0xd4000001 (little-endian)
+            let code: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+            core::ptr::copy_nonoverlapping(code.as_ptr(), p, 8);
+        }
+        PA.store(pa, Ordering::Relaxed);
+    }
+    pa
 }
 
 /// Carga y arranca los agentes del sistema del manifiesto.

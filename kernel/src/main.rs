@@ -15,6 +15,7 @@ pub mod cpu;
 pub mod gic;
 pub mod heap;
 pub mod ipc;
+pub mod signal;
 pub mod sync;
 pub mod task;
 pub mod timer;

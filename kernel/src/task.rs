@@ -64,6 +64,10 @@ pub struct Agent {
     /// el kernel DEBE conmutarlo con el agente — la cicatriz del cap. 12:
     /// sin esto, el errno de un proceso aterriza en el TLS de otro.
     pub tpidr: u64,
+    /// Señales pendientes (bit N = señal N) y la tabla de handlers:
+    /// 0 = acción por defecto, 1 = ignorar, otro valor = dirección EL0.
+    pub sig_pending: u64,
+    pub sig_handlers: Box<[u64; 64]>,
     /// VA (kernel) de la base de la pila de kernel, para liberarla un día.
     kstack_pa: u64,
 }
@@ -79,6 +83,22 @@ impl FpState {
     fn zeroed() -> Box<FpState> {
         Box::new(FpState { q: [0; 32], fpsr: 0, fpcr: 0 })
     }
+
+    /// Para buffers temporales en la pila del kernel (señales).
+    pub fn zeroed_inline() -> FpState {
+        FpState { q: [0; 32], fpsr: 0, fpcr: 0 }
+    }
+}
+
+/// Instantánea de los registros FP/SIMD vivos (pertenecen al EL0 actual:
+/// el kernel es softfloat y no los toca).
+pub fn fp_snapshot(out: &mut FpState) {
+    unsafe { fp_save(out) };
+}
+
+/// Restaura unos registros FP/SIMD guardados (el sigreturn del cap. 14).
+pub fn fp_install(src: &FpState) {
+    unsafe { fp_restore(src) };
 }
 
 extern "C" {
@@ -119,6 +139,8 @@ pub fn init_idle() {
         mmap_next: 0,
         fp: FpState::zeroed(),
         tpidr: 0,
+        sig_pending: 0,
+        sig_handlers: Box::new([0; 64]),
         kstack_pa: 0,
     }));
 }
@@ -183,6 +205,8 @@ pub fn spawn_at(
         mmap_next: 0x10_0000_0000,
         fp: FpState::zeroed(),
         tpidr: 0,
+        sig_pending: 0,
+        sig_handlers: Box::new([0; 64]),
         kstack_pa,
     }));
     slot
@@ -243,6 +267,12 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
         // El hijo hereda el TLS vivo del padre (el valor del registro, no
         // el campo: el campo del padre está rancio mientras corre).
         tpidr: crate::cpu::read_sysreg!(tpidr_el0),
+        // Hereda los handlers de señal; lo pendiente NO se hereda (POSIX).
+        sig_pending: 0,
+        sig_handlers: {
+            let table = agents();
+            Box::new(*table[current_id()].as_ref().unwrap().sig_handlers)
+        },
         kstack_pa,
     }));
     slot
@@ -264,6 +294,10 @@ pub fn exec_current(
         a.aspace = Some(aspace); // el viejo se libera aquí
         a.brk = brk;
         a.mmap_next = 0x10_0000_0000;
+        // Las señales no sobreviven a la metamorfosis: handlers a la
+        // acción por defecto y nada pendiente (POSIX manda).
+        a.sig_pending = 0;
+        *a.sig_handlers = [0; 64];
         // TTBR0 apunta aún a las tablas viejas (¡ya liberadas!): cargar
         // las nuevas y purgar lo que el TLB recuerde de este ASID.
         let asid = (cur as u64) & 0xff;
@@ -407,6 +441,29 @@ pub fn try_cow(far: u64) -> bool {
         }
     }
     false
+}
+
+/// Mata a un agente DESDE FUERA (una señal fatal del cap. 14): manda los
+/// avisos póstumos en su nombre — el difunto ya no puede hablar — y lo
+/// marca muerto. Para el agente actual se usa el camino normal
+/// (notify_exit + exit_current), nunca este.
+pub fn kill_agent(slot: AgentId, code: u64) {
+    use kos_abi::{agents as ids, tag, Message};
+    debug_assert!(slot != current_id());
+    {
+        let table = agents();
+        match table[slot].as_mut() {
+            Some(a) if a.state != State::Dead => {
+                a.state = State::Dead;
+                a.aspace = None;
+            }
+            _ => return,
+        }
+    }
+    let mut m = Message::new(tag::PROC_EXIT);
+    m.data[0] = code & 0xff;
+    crate::ipc::ksend_from(slot, ids::PEA as usize, m);
+    crate::ipc::ksend_from(slot, ids::VFS as usize, Message::new(tag::FD_EXIT));
 }
 
 /// Diagnóstico: volcar el walk de `va` en el dominio del agente actual.

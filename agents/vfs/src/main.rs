@@ -177,6 +177,42 @@ fn pump(pi: usize) {
     }
 }
 
+/// Elimina de todas las tuberías las peticiones aparcadas de un difunto:
+/// responderle sería gritar al vacío, y entregarle datos sería perderlos.
+fn purge_parked(who: u32) {
+    for pi in 0..NPIPES {
+        let p = &mut pipes()[pi];
+        if !p.used {
+            continue;
+        }
+        let mut keep_r = [PReader { who: 0, want: 0 }; NPARK];
+        let mut n = 0;
+        for k in 0..p.pr_n {
+            let e = p.pr[(p.pr_h + k) % NPARK];
+            if e.who != who {
+                keep_r[n] = e;
+                n += 1;
+            }
+        }
+        p.pr = keep_r;
+        p.pr_h = 0;
+        p.pr_n = n;
+
+        let mut keep_w = [PWriter { who: 0, len: 0, bytes: [0; 32] }; NPARK];
+        let mut n = 0;
+        for k in 0..p.pw_n {
+            let e = p.pw[(p.pw_h + k) % NPARK];
+            if e.who != who {
+                keep_w[n] = e;
+                n += 1;
+            }
+        }
+        p.pw = keep_w;
+        p.pw_h = 0;
+        p.pw_n = n;
+    }
+}
+
 // --------------------------------------- archivos abiertos (tabla global)
 
 #[derive(Clone, Copy, PartialEq)]
@@ -439,6 +475,11 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 }
                 let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
                 procs[from as usize % NPROC] = PROC_NONE;
+                // Purgar los fantasmas: peticiones aparcadas del difunto.
+                purge_parked(from);
+                let mut c = Message::new(tag::TTY_CANCEL);
+                c.data[0] = from as u64;
+                user::send(agents::TTY, &c);
                 continue; // sin respuesta
             }
 
