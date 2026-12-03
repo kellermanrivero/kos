@@ -105,20 +105,24 @@ degradada a detalle) y ~~la mitad honesta del VM server~~ (32: el
 cargador de exec emigró al PEA; el kernel ya no sabe deletrear ELF —
 ni W+X).
 
-## La temporada virtio
+## La temporada virtio (ejecutada entera)
 
 Con el cargador fuera del kernel, tocaba demostrar la tesis en vivo:
-que un driver nuevo es `cargo new` más una línea de manifiesto. El
-plan: ~~virtio-rng~~ (33: el driver de una tarde — y AT_RANDOM dejó de
-ser el timer disfrazado), ~~virtio-input~~ (34: el dispositivo que
-habla primero, y el driver bilingüe legacy/modern), ~~virtio-gpu~~
-(35: la pantalla se gobierna por mensajes — y una K color óxido en el
-scanout) y 9p.
+que un driver nuevo es `cargo new` más una línea de manifiesto. Los
+capítulos 33 a 36 la recorrieron completa: ~~virtio-rng~~ (33: el
+driver de una tarde — y AT_RANDOM dejó de ser el timer disfrazado),
+~~virtio-input~~ (34: el dispositivo que habla primero, y el driver
+bilingüe legacy/modern), ~~virtio-gpu~~ (35: la pantalla se gobierna
+por mensajes — y una K color óxido en el scanout) y ~~9p~~ (36: un
+directorio del Mac montado en /host, y el veredicto de la historia:
+cuando Bell Labs pensó los archivos hasta el final, le salieron
+mensajes). Inventario total en el kernel: cuatro sondeos, cuatro
+líneas de manifiesto, una syscall traducida.
 
 Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
 la curva de `syscalls` en silicio real (24), y la otra mitad del VM
 server — tablas de páginas y pagers en espacio de usuario, la tesis
-de MINIX con todas sus consecuencias. Treinta y seis capítulos de
+de MINIX con todas sus consecuencias. Treinta y siete capítulos de
 herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

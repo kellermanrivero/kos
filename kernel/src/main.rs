@@ -203,6 +203,10 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
             if gpu.is_some() {
                 println!("[kernel] pantalla virtio-gpu detectada");
             }
+            let ninep = bootimg::probe_virtio(&hw, 9);
+            if ninep.is_some() {
+                println!("[kernel] carpeta compartida virtio-9p detectada");
+            }
             bootimg::load_boot_agents(
                 initrd,
                 hw.uart_base,
@@ -213,6 +217,7 @@ pub extern "C" fn kmain(dtb_pa: *const u8) -> ! {
                 rng,
                 input,
                 gpu,
+                ninep,
             );
             match bootimg::spawn_posix(initrd, "bin/init", &["/bin/init"]) {
                 Some(id) => println!("[kernel] /bin/init cargado como agente {}", id),

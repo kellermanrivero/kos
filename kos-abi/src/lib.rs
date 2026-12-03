@@ -135,6 +135,7 @@ pub mod agents {
     pub const RNG: u32 = 13; // driver de entropía virtio-rng (cap. 33)
     pub const INPUT: u32 = 14; // driver de teclado virtio-input (cap. 34)
     pub const GPU: u32 = 15; // driver de pantalla virtio-gpu (cap. 35)
+    pub const NINEP: u32 = 16; // cliente 9P sobre virtio-9p (cap. 36)
 }
 
 /// El vocabulario entre agentes. data[] según el tag.

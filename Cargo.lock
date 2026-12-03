@@ -61,6 +61,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ninep"
+version = "0.1.0"
+dependencies = [
+ "kos-abi",
+]
+
+[[package]]
 name = "pea"
 version = "0.1.0"
 dependencies = [

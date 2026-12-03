@@ -30,6 +30,7 @@ const MANIFEST: &[(&str, usize)] = &[
     ("boot/rng", kos_abi::agents::RNG as usize),
     ("boot/input", kos_abi::agents::INPUT as usize),
     ("boot/gpu", kos_abi::agents::GPU as usize),
+    ("boot/ninep", kos_abi::agents::NINEP as usize),
 ];
 
 /// Busca un dispositivo virtio concreto (2=blk, 1=net) entre los slots
@@ -164,6 +165,7 @@ pub fn load_boot_agents(
     rng: Option<(u64, u32)>,
     input: Option<(u64, u32)>,
     gpu: Option<(u64, u32)>,
+    ninep: Option<(u64, u32)>,
 ) {
     for &(path, slot) in MANIFEST {
         // Sin el dispositivo virtio, su driver (y acompañantes) sobran.
@@ -176,6 +178,7 @@ pub fn load_boot_agents(
             s if s == kos_abi::agents::RNG as usize => Some(&rng),
             s if s == kos_abi::agents::INPUT as usize => Some(&input),
             s if s == kos_abi::agents::GPU as usize => Some(&gpu),
+            s if s == kos_abi::agents::NINEP as usize => Some(&ninep),
             _ => None,
         };
         if (is_disk && blk.is_none()) || dev.map_or(false, |d| d.is_none()) {

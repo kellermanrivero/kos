@@ -444,6 +444,7 @@ static mut MOUNTS: [Mnt; NMOUNTS] = {
     let mut m = [MNT_NONE; NMOUNTS];
     m[0] = Mnt { prefix: [b'd', b'i', b's', b'k', 0, 0, 0, 0, 0, 0, 0, 0], plen: 4, fs: agents::EXT2, used: true, alive: None };
     m[1] = Mnt { prefix: [b'd', b'i', b's', b'k', b'2', 0, 0, 0, 0, 0, 0, 0], plen: 5, fs: agents::EXT2B, used: true, alive: None };
+    m[2] = Mnt { prefix: [b'h', b'o', b's', b't', 0, 0, 0, 0, 0, 0, 0, 0], plen: 4, fs: agents::NINEP, used: true, alive: None };
     m
 };
 

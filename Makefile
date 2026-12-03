@@ -8,7 +8,7 @@ DISK     := target/disk.img
 DISK2    := target/disk2.img
 MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)
 OBJCOPY  := aarch64-none-elf-objcopy
-AGENTS   := pea vfs tty ramfs blk ext2 silo net gdir rng input gpu
+AGENTS   := pea vfs tty ramfs blk ext2 silo net gdir rng input gpu ninep
 
 .PHONY: all build agents userland initramfs disk redisk run gdb test clippy book serve-book clean
 
@@ -62,7 +62,14 @@ redisk:
 	rm -f $(DISK) $(DISK2)
 	$(MAKE) disk
 
-run: build initramfs disk
+# La carpeta compartida con el host (cap. 36): se monta en /host.
+HOSTSHARE := target/hostshare
+
+$(HOSTSHARE):
+	mkdir -p $(HOSTSHARE)
+	printf 'Hola desde tu Mac: este archivo NO vive en ninguna imagen de disco.\n' > $(HOSTSHARE)/desde-el-mac.txt
+
+run: build initramfs disk $(HOSTSHARE)
 	scripts/run-qemu.sh $(IMAGE) -initrd $(INITRAMFS) \
 	  -drive if=none,file=$(DISK),format=raw,id=hd0 \
 	  -device virtio-blk-device,drive=hd0 \
@@ -71,7 +78,9 @@ run: build initramfs disk
 	  -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
 	  -device virtio-rng-device \
 	  -device virtio-keyboard-device \
-	  -device virtio-gpu-device
+	  -device virtio-gpu-device \
+	  -fsdev local,path=$(HOSTSHARE),security_model=none,id=fs0 \
+	  -device virtio-9p-device,fsdev=fs0,mount_tag=host
 
 # Espera a gdb/lldb en :1234 (usar `aarch64-none-elf-gdb $(KERNEL)` + target remote :1234)
 gdb: build initramfs

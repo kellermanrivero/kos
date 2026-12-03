@@ -38,5 +38,6 @@
 - [virtio-rng: el driver de una tarde](cap33-virtio-rng.md)
 - [virtio-input: el dispositivo que habla primero](cap34-virtio-input.md)
 - [virtio-gpu: la pantalla también es un agente](cap35-virtio-gpu.md)
+- [9P: el protocolo que llegó treinta años antes](cap36-9p.md)
 
 [Epílogo](epilogo.md)
