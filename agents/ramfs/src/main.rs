@@ -149,6 +149,19 @@ pub extern "C" fn umain(initrd_va: u64, initrd_len: u64) -> ! {
             tag::FFORGET => {
                 reply.tag = tag::FFORGET_R; // ids del cpio: eternos tambien
             }
+            tag::FUTIME => {
+                // El cpio vive fuera del tiempo (cap. 42): consulta = 0,
+                // fijar = EROFS. Pero SIEMPRE se contesta — el FS mudo
+                // bloquea al VFS, y esa lección ya está pagada.
+                reply.tag = tag::FUTIME_R;
+                if msg.data[1] == u64::MAX && msg.data[2] == u64::MAX {
+                    reply.data[0] = 0;
+                    reply.data[1] = 0;
+                    reply.data[2] = 0;
+                } else {
+                    reply.data[0] = (-30i64) as u64; // -EROFS
+                }
+            }
             tag::FWRITE | tag::FWRITE_BIG | tag::FTRUNC | tag::FCREATE
             | tag::FUNLINK | tag::FMKDIR
             | tag::FRENAME | tag::FSYMLINK | tag::FLINK => {

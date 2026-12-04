@@ -44,5 +44,7 @@
 - [tcc: un compilador de C dentro de K OS](cap39-tcc.md)
 - [coreutils: cien herramientas y tres jueces](cap40-coreutils.md)
 - [bash: el shell de los demás](cap41-bash.md)
+- [libc-test: el tribunal de musl](cap42-libc-test.md)
+- [LTP: el juez que trae su propia báscula](cap43-ltp.md)
 
 [Epílogo](epilogo.md)

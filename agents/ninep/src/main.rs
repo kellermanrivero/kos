@@ -21,7 +21,9 @@ use kos_abi::{tag, user, Message, ANY, FROM_KERNEL, TAG_NOTIFY};
 const MMIO: u64 = 0x2000_0000;
 const DMA_VA: u64 = 0x3000_0000;
 const QSIZE: usize = 8;
-const MSIZE: u32 = 8192;
+// msize 8K→64K (cap. 42): QEMU avisaba de "degraded performance" y el
+// tribunal lo midió — cargar un examen de 500K costaba 128 viajes de 4K.
+const MSIZE: u32 = 65536;
 
 // Registros virtio-mmio (ambos dialectos, cap. 34).
 const MAGIC: u64 = 0x00;
@@ -53,13 +55,13 @@ const ST_DRIVER: u32 = 2;
 const ST_DRIVER_OK: u32 = 4;
 const ST_FEATURES_OK: u32 = 8;
 
-// Layout DMA (6 páginas): anillos en las dos primeras, y los buffers
-// de mensaje 9P (T hacia el host, R de vuelta) de 8K cada uno.
+// Layout DMA (34 páginas): anillos en las dos primeras, y los buffers
+// de mensaje 9P (T hacia el host, R de vuelta) de 64K cada uno.
 const OFF_DESC: u64 = 0;
 const OFF_AVAIL: u64 = 128;
 const OFF_USED: u64 = 4096;
 const OFF_TX: u64 = 8192;
-const OFF_RX: u64 = 16384;
+const OFF_RX: u64 = 8192 + MSIZE as u64;
 
 // El vocabulario 9P2000.L que usamos (tipo T; la R es tipo+1).
 const T_VERSION: u8 = 100;
@@ -184,7 +186,7 @@ impl Ninep {
         assert!(reg_read(DEVICE_ID) == 9, "no es un virtio-9p");
         let version = reg_read(VERSION);
 
-        let dma_pa = user::alloc_dma(DMA_VA, 6 * 4096);
+        let dma_pa = user::alloc_dma(DMA_VA, 34 * 4096);
         assert!(dma_pa > 0, "sin memoria DMA");
         let dma_pa = dma_pa as u64;
 
@@ -322,7 +324,7 @@ impl Ninep {
 
     /// getattr del fid: (tamaño, clase). La clase vive en el qid.type:
     /// QTDIR=0x80 → 1, QTSYMLINK=0x02 → 2, lo demás → 0 (archivo).
-    fn getattr(&mut self, fid: u32) -> Result<(u64, u64), i64> {
+    fn getattr(&mut self, fid: u32) -> Result<(u64, u64, u64, u64), i64> {
         t_begin(T_GETATTR);
         w32(fid);
         w64(0x3fff); // request_mask: lo básico entero
@@ -330,9 +332,13 @@ impl Ninep {
             return Err(self.lerror());
         }
         // Rgetattr: valid[8] qid[13] mode[4] uid[4] gid[4] nlink[8]
-        //           rdev[8] size[8] ...
+        //           rdev[8] size[8] blksize[8] blocks[8] atime[8+8]
+        //           mtime_sec[8] ... — el host lleva el reloj (cap. 42).
         let qid_type = r8(7 + 8);
-        let size = r64(7 + 8 + 13 + 4 + 4 + 4 + 8 + 8);
+        let base = 7 + 8 + 13 + 4 + 4 + 4 + 8 + 8;
+        let size = r64(base);
+        let atime = r64(base + 24);
+        let mtime = r64(base + 40);
         let kind = if qid_type & 0x80 != 0 {
             1
         } else if qid_type & 0x02 != 0 {
@@ -340,7 +346,7 @@ impl Ninep {
         } else {
             0
         };
-        Ok((size, kind))
+        Ok((size, kind, mtime, atime))
     }
 
     /// Lee el destino del symlink al que apunta `fid` (Treadlink).
@@ -515,7 +521,7 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                         break;
                     }
                     match p9.getattr(OP_FID) {
-                        Ok((_, 2)) if !nofollow => {
+                        Ok((_, 2, _, _)) if !nofollow => {
                             if hops >= 8 {
                                 reply.data[0] = (-40i64) as u64; // ELOOP
                                 p9.clunk(OP_FID);
@@ -539,7 +545,7 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                             }
                             break;
                         }
-                        Ok((size, kind)) => {
+                        Ok((size, kind, mtime, atime)) => {
                             let id = p9.slot(&path[..plen]);
                             if msg.data[0] & 2 != 0 && id != 0 {
                                 // bit de retencion (cap. 39): habra un fd
@@ -549,6 +555,8 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                             reply.data[0] = id;
                             reply.data[1] = size;
                             reply.data[2] = kind;
+                            reply.data[3] = mtime; // stat los cuenta (cap. 42)
+                            reply.data[4] = atime;
                         }
                         Err(e) => reply.data[0] = e as u64,
                     }
@@ -600,7 +608,7 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                             // una sola copia intermedia (la nuestra).
                             let mut done = 0u64;
                             loop {
-                                let want = (max - done).min(4096);
+                                let want = (max - done).min(61440); // msize - cabeceras
                                 if want == 0 {
                                     break;
                                 }
@@ -724,7 +732,7 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                             // tras la cabecera del Twrite (23 bytes).
                             let mut done = 0u64;
                             while done < len {
-                                let chunk = (len - done).min(4096);
+                                let chunk = (len - done).min(61440); // msize - cabeceras
                                 t_begin(T_WRITE);
                                 w32(OP_FID);
                                 w64(off + done);
@@ -752,6 +760,56 @@ pub extern "C" fn umain(mmio_pa: u64, irq: u64) -> ! {
                             } else {
                                 -5
                             }
+                        }
+                    }
+                    None => -9,
+                }) as u64;
+            }
+            tag::FUTIME => {
+                // Tiempos (cap. 42): MAX,MAX = consulta; si no, Tsetattr
+                // con ATIME_SET|MTIME_SET — y el host los hace de verdad.
+                reply.tag = tag::FUTIME_R;
+                let (at, mt) = (msg.data[1], msg.data[2]);
+                reply.data[0] = (match p9.path_buf(msg.data[0]) {
+                    Some((t, plen)) => {
+                        let r = p9.walk(&t[..plen], OP_FID);
+                        if r < 0 {
+                            r
+                        } else if at == u64::MAX && mt == u64::MAX {
+                            let r = match p9.getattr(OP_FID) {
+                                Ok((_, _, mtime, atime)) => {
+                                    reply.data[1] = atime;
+                                    reply.data[2] = mtime;
+                                    0
+                                }
+                                Err(e) => e,
+                            };
+                            p9.clunk(OP_FID);
+                            r
+                        } else {
+                            t_begin(T_SETATTR);
+                            w32(OP_FID);
+                            // valid: ATIME(16)|MTIME(32)|ATIME_SET(128)|
+                            // MTIME_SET(256) — solo los que no sean MAX.
+                            let mut valid = 0u32;
+                            if at != u64::MAX {
+                                valid |= 16 | 128;
+                            }
+                            if mt != u64::MAX {
+                                valid |= 32 | 256;
+                            }
+                            w32(valid);
+                            w32(0); // mode
+                            w32(0); // uid
+                            w32(0); // gid
+                            w64(0); // size
+                            w64(if at == u64::MAX { 0 } else { at }); // atime_sec
+                            w64(0); // atime_nsec
+                            w64(if mt == u64::MAX { 0 } else { mt }); // mtime_sec
+                            w64(0); // mtime_nsec
+                            let r = if p9.rpc() == R_LERROR { p9.lerror() } else { 0 };
+                            p9.clunk(OP_FID);
+                            r
                         }
                     }
                     None => -9,

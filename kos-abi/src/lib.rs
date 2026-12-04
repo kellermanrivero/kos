@@ -86,6 +86,9 @@ pub mod sys {
     /// mem_info() → nº de marcos físicos libres. Instrumentación para la
     /// demo de copy-on-write (cap. 12): medir cuánto cuesta un fork.
     pub const MEM_INFO: u64 = 0x1030;
+    /// time_now() → segundos UNIX (PL031 del arranque + uptime). El reloj
+    /// de pared de los agentes FS: ext2 estampa mtimes con esto (cap. 42).
+    pub const TIME_NOW: u64 = 0x1031;
     /// sig_post(slot, señal): encender una señal POSIX en otro agente.
     /// Solo privilegiados — lo usa el PEA para repartir el Ctrl-C.
     pub const SIG_POST: u64 = 0x1040;
@@ -479,6 +482,16 @@ pub mod tag {
     /// El último fd del id se cerró: el FS puede olvidarlo. data[0]=id.
     pub const FFORGET: u32 = 0xce;
     pub const FFORGET_R: u32 = 0xcf;
+
+    /// Tiempos de archivo (cap. 42): data[0]=id, data[1]=atime, data[2]=mtime
+    /// (segundos UNIX). MAX en ambos = consulta pura → la respuesta trae
+    /// data[1]=atime, data[2]=mtime. MAX en uno solo = ese campo no se toca.
+    pub const FUTIME: u32 = 0xd0;
+    pub const FUTIME_R: u32 = 0xd1;
+    /// utimensat por ruta (cap. 42): la ruta llegó antes por PATH_ARG
+    /// (corr = dirfd+1); data[0]=atime, data[1]=mtime, sentinelas de FUTIME.
+    pub const UTIME: u32 = 0xd2;
+    pub const UTIME_R: u32 = 0xd3;
 }
 
 impl Message {

@@ -227,6 +227,66 @@ enum Node {
     /// Extremos de una tubería (índice en PIPES).
     PipeR(usize),
     PipeW(usize),
+    /// El /proc mínimo (cap. 43): archivos sintéticos con contenido
+    /// generado al leer. 0 = meminfo, 1 = version. El arnés de LTP lee
+    /// /proc/meminfo antes de CADA examen; sin esto, 476 TBROK.
+    Proc(u8),
+}
+
+/// Genera el contenido de un nodo /proc. Devuelve la longitud.
+fn gen_proc(kind: u8, out: &mut [u8; 256]) -> usize {
+    struct W<'a>(&'a mut [u8; 256], usize);
+    impl W<'_> {
+        fn put(&mut self, s: &str) {
+            for b in s.bytes() {
+                if self.1 < 256 {
+                    self.0[self.1] = b;
+                    self.1 += 1;
+                }
+            }
+        }
+        fn num(&mut self, mut n: u64) {
+            let mut d = [0u8; 20];
+            let mut i = 0;
+            loop {
+                d[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                i += 1;
+                if n == 0 {
+                    break;
+                }
+            }
+            while i > 0 {
+                i -= 1;
+                if self.1 < 256 {
+                    self.0[self.1] = d[i];
+                    self.1 += 1;
+                }
+            }
+        }
+    }
+    let mut w = W(out, 0);
+    match kind {
+        0 => {
+            // Los números de verdad: marcos libres del kernel, en kB.
+            let libres_kb = user::mem_info() * 4;
+            w.put("MemTotal:       524288 kB\n");
+            w.put("MemFree:        ");
+            w.num(libres_kb);
+            w.put(" kB\n");
+            w.put("MemAvailable:   ");
+            w.num(libres_kb);
+            w.put(" kB\n");
+            w.put("Buffers:        0 kB\n");
+            w.put("Cached:         0 kB\n");
+            w.put("SwapTotal:      0 kB\n");
+            w.put("SwapFree:       0 kB\n");
+        }
+        _ => {
+            w.put("Linux version 6.0.0-kos (kos@kos) #42 SMP\n");
+        }
+    }
+    w.1
 }
 
 #[derive(Clone, Copy)]
@@ -245,10 +305,16 @@ struct Of {
     /// resuelve "aa" contra ESTA ruta del dirfd, no contra el cwd.
     path: [u8; 32],
     plen: u8,
+    /// Lock consultivo de fcntl (cap. 42), de ARCHIVO ENTERO: 0 libre,
+    /// 1 lectura, 2 escritura — y quién lo tiene. POSIX pide rangos de
+    /// bytes; esta casa concede el archivo completo y lo confiesa. Para
+    /// un sistema de un solo usuario, la diferencia es académica.
+    lock: u8,
+    lock_owner: u32,
 }
 
 const MAX_OF: usize = 64;
-const OF_FREE: Of = Of { node: Node::Free, pos: 0, refs: 0, emitted: 0, flags: 0, path: [0; 32], plen: 0 };
+const OF_FREE: Of = Of { node: Node::Free, pos: 0, refs: 0, emitted: 0, flags: 0, path: [0; 32], plen: 0, lock: 0, lock_owner: 0 };
 static mut OFS: [Of; MAX_OF] = [OF_FREE; MAX_OF];
 
 fn ofs() -> &'static mut [Of; MAX_OF] {
@@ -258,7 +324,7 @@ fn ofs() -> &'static mut [Of; MAX_OF] {
 
 fn of_alloc(node: Node) -> Option<usize> {
     let slot = ofs().iter().position(|o| o.node == Node::Free)?;
-    ofs()[slot] = Of { node, pos: 0, refs: 1, emitted: 0, flags: 0, path: [0; 32], plen: 0 };
+    ofs()[slot] = Of { node, pos: 0, refs: 1, emitted: 0, flags: 0, path: [0; 32], plen: 0, lock: 0, lock_owner: 0 };
     Some(slot)
 }
 
@@ -289,7 +355,7 @@ fn of_unref(idx: usize) {
             f.data[0] = id;
             let _ = fs_call(fs, &f);
         }
-        Node::Free => {}
+        Node::Free | Node::Proc(_) => {}
     }
 }
 
@@ -299,6 +365,16 @@ const NPROC: usize = 64;
 const NFD: usize = 16;
 const FD_FREE: u8 = 0xff;
 const FD_CONSOLE: u8 = 0xfe;
+// El /dev mínimo (cap. 42): null y zero son MARCADORES en la tabla de
+// fds, como la consola — no hay archivo abierto detrás, solo semántica.
+// /dev/tty ni siquiera necesita marcador propio: ES la consola.
+const FD_DEVNULL: u8 = 0xfd;
+const FD_DEVZERO: u8 = 0xfc;
+
+/// ¿Marcador especial (consola, /dev/*) o índice real de OFS?
+fn fd_is_marker(slot: u8) -> bool {
+    slot >= FD_DEVZERO
+}
 
 #[derive(Clone, Copy)]
 struct ProcFds {
@@ -339,6 +415,8 @@ fn proc_fds(owner: u32) -> &'static mut [u8; NFD] {
 
 enum Res {
     Console,
+    DevNull,
+    DevZero,
     Open(usize),
     Bad,
 }
@@ -366,6 +444,8 @@ fn resolve(owner: u32, fd: u64) -> Res {
     match proc_fds(owner)[fd as usize] {
         FD_FREE => Res::Bad,
         FD_CONSOLE => Res::Console,
+        FD_DEVNULL => Res::DevNull,
+        FD_DEVZERO => Res::DevZero,
         idx => Res::Open(idx as usize),
     }
 }
@@ -381,7 +461,7 @@ fn close_fd(owner: u32, fd: u64) -> i64 {
     let slot = proc_fds(owner)[fd as usize];
     match slot {
         FD_FREE => EBADF,
-        FD_CONSOLE => {
+        m if fd_is_marker(m) => {
             proc_fds(owner)[fd as usize] = FD_FREE;
             0
         }
@@ -474,7 +554,7 @@ fn fs_call(fs: u32, msg: &Message) -> Option<Message> {
 // listable, ampliable (MOUNT_ADD) y desmontable (UMOUNT) en caliente.
 // La raíz sigue siendo el ramfs; todo lo demás es política de datos.
 
-const NMOUNTS: usize = 4;
+const NMOUNTS: usize = 6;
 
 #[derive(Clone, Copy)]
 struct Mnt {
@@ -493,6 +573,10 @@ static mut MOUNTS: [Mnt; NMOUNTS] = {
     m[0] = Mnt { prefix: [b'd', b'i', b's', b'k', 0, 0, 0, 0, 0, 0, 0, 0], plen: 4, fs: agents::EXT2, used: true, alive: None };
     m[1] = Mnt { prefix: [b'd', b'i', b's', b'k', b'2', 0, 0, 0, 0, 0, 0, 0], plen: 5, fs: agents::EXT2B, used: true, alive: None };
     m[2] = Mnt { prefix: [b'h', b'o', b's', b't', 0, 0, 0, 0, 0, 0, 0, 0], plen: 4, fs: agents::NINEP, used: true, alive: None };
+    // /tmp es el ext2 del disco con otro nombre (cap. 42): musl clava
+    // tmpfile() en "/tmp" sin mirar TMPDIR, y libc-test lo usa. Montar
+    // es dar nombre (cap. 29) — aquí, dar un segundo nombre.
+    m[3] = Mnt { prefix: [b't', b'm', b'p', 0, 0, 0, 0, 0, 0, 0, 0, 0], plen: 3, fs: agents::EXT2, used: true, alive: None };
     m
 };
 
@@ -613,6 +697,32 @@ fn do_open(from: u32, msg: &Message) -> i64 {
         return ENAMETOOLONG;
     }
     let base = fd_base(from, msg.corr);
+    // El /dev mínimo (cap. 42): tres nombres que no viven en ningún FS.
+    if let Some((abs, alen)) = resolve_path_at(from, base, &path[..len]) {
+        let marker = match &abs[..alen] {
+            b"dev/null" => Some(FD_DEVNULL),
+            b"dev/zero" => Some(FD_DEVZERO),
+            b"dev/tty" => Some(FD_CONSOLE),
+            _ => None,
+        };
+        if let Some(m) = marker {
+            let Some(fd) = fd_alloc(from) else { return EMFILE };
+            proc_fds(from)[fd] = m;
+            return fd as i64;
+        }
+        // El /proc mínimo (cap. 43): nodos sintéticos con posición.
+        let pk = match &abs[..alen] {
+            b"proc/meminfo" => Some(0u8),
+            b"proc/version" => Some(1u8),
+            _ => None,
+        };
+        if let Some(k) = pk {
+            let Some(fd) = fd_alloc(from) else { return EMFILE };
+            let Some(of) = of_alloc(Node::Proc(k)) else { return ENFILE };
+            proc_fds(from)[fd] = of as u8;
+            return fd as i64;
+        }
+    }
     let mut opath = ([0u8; 32], 0usize);
     let (fs, mut r) = match lookup_follow(from, &path[..len], false, true, base) {
         Ok((fs, r, abs, alen)) => {
@@ -748,7 +858,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 let child = (msg.data[0] as usize) % NPROC;
                 let parent_tab = *proc_fds(from);
                 for &slot in parent_tab.iter() {
-                    if slot != FD_FREE && slot != FD_CONSOLE {
+                    if slot != FD_FREE && !fd_is_marker(slot) {
                         ofs()[slot as usize].refs += 1;
                     }
                 }
@@ -759,6 +869,13 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             }
 
             tag::FD_EXIT => {
+                // Los locks de fcntl mueren con su dueño (POSIX manda).
+                for of in ofs().iter_mut() {
+                    if of.lock_owner == from {
+                        of.lock = 0;
+                        of.lock_owner = 0;
+                    }
+                }
                 for fd in 0..NFD as u64 {
                     let _ = close_fd(from, fd);
                 }
@@ -789,6 +906,8 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     let slot = match resolve(from, old) {
                         Res::Bad => return EBADF,
                         Res::Console => FD_CONSOLE,
+                        Res::DevNull => FD_DEVNULL,
+                        Res::DevZero => FD_DEVZERO,
                         Res::Open(i) => i as u8,
                     };
                     let new = if msg.data[1] == u64::MAX {
@@ -807,7 +926,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     }
                     let _ = close_fd(from, new); // dup2 cierra el destino
                     proc_fds(from)[new as usize] = slot;
-                    if slot != FD_CONSOLE {
+                    if !fd_is_marker(slot) {
                         ofs()[slot as usize].refs += 1;
                     }
                     new as i64
@@ -821,9 +940,42 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 let gid = msg.data[2] as u32;
                 reply.data[0] = (match resolve(from, msg.data[0]) {
                     Res::Console => ENOSYS, // la consola es línea a línea
+                    Res::DevNull => 0, // EOF perpetuo
+                    Res::DevZero => {
+                        // ceros a granel, en sorbos del tamaño de un pipe.
+                        let tmp = [0u8; PIPE_BUF];
+                        let n = want.min(PIPE_BUF as u64);
+                        if user::gcopy(from, gid, 0, tmp.as_ptr() as u64, n, true) < 0 {
+                            EFAULT
+                        } else {
+                            n as i64
+                        }
+                    }
                     Res::Bad => EBADF,
                     Res::Open(i) => match ofs()[i].node {
                         Node::Free | Node::PipeW(_) => EBADF,
+                        Node::Proc(k) => {
+                            let mut txt = [0u8; 256];
+                            let len = gen_proc(k, &mut txt) as u64;
+                            let pos = ofs()[i].pos.min(len);
+                            let n = (len - pos).min(want);
+                            if n == 0 {
+                                0
+                            } else if user::gcopy(
+                                from,
+                                gid,
+                                0,
+                                txt[pos as usize..].as_ptr() as u64,
+                                n,
+                                true,
+                            ) < 0
+                            {
+                                EFAULT
+                            } else {
+                                ofs()[i].pos += n;
+                                n as i64
+                            }
+                        }
                         Node::PipeR(pi) => {
                             let p = &mut pipes()[pi];
                             if p.len == 0 {
@@ -873,6 +1025,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 let gid = msg.data[2] as u32;
                 reply.data[0] = (match resolve(from, msg.data[0]) {
                     Res::Console => ENOSYS,
+                    Res::DevNull | Res::DevZero => len as i64, // tragado
                     Res::Bad => EBADF,
                     Res::Open(i) => match ofs()[i].node {
                         Node::PipeW(pi) => {
@@ -1061,6 +1214,12 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                             reply.data[0] = EBADF as u64;
                         }
                     }
+                    Res::DevNull | Res::DevZero => {
+                        let mut b = [0u8; 32];
+                        let len = msg.get_bytes(&mut b);
+                        reply.tag = tag::WRITE_R;
+                        reply.data[0] = len as u64; // tragado sin masticar
+                    }
                     Res::Bad => {
                         reply.tag = tag::WRITE_R;
                         reply.data[0] = EBADF as u64;
@@ -1080,6 +1239,16 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                         continue;
                     }
                     Res::Open(i) => match ofs()[i].node {
+                        Node::Proc(k) => {
+                            let want = (msg.data[2] as usize).clamp(1, 32);
+                            let mut txt = [0u8; 256];
+                            let len = gen_proc(k, &mut txt);
+                            let pos = (ofs()[i].pos as usize).min(len);
+                            let n = (len - pos).min(want);
+                            ofs()[i].pos += n as u64;
+                            reply_read(from, &txt[pos..pos + n]);
+                            continue;
+                        }
                         Node::PipeR(pi) => {
                             let want = (msg.data[2] as usize).clamp(1, 32);
                             let p = &mut pipes()[pi];
@@ -1121,6 +1290,16 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                             }
                         }
                     },
+                    Res::DevNull => {
+                        reply_read(from, &[]); // EOF perpetuo
+                        continue;
+                    }
+                    Res::DevZero => {
+                        let want = (msg.data[2] as usize).clamp(1, 32);
+                        let zeros = [0u8; 32];
+                        reply_read(from, &zeros[..want]);
+                        continue;
+                    }
                     Res::Bad => {
                         reply.tag = tag::READ_R;
                         reply.data[0] = EBADF as u64;
@@ -1204,6 +1383,7 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                         }
                     }
                     Res::Console => -29,
+                    Res::DevNull | Res::DevZero => 0, // el cursor es decorado
                     Res::Bad => EBADF,
                 }) as u64;
             }
@@ -1278,6 +1458,29 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 if msg.data[1] != 0 {
                     let mut path = [0u8; 32];
                     let len = msg.get_bytes(&mut path);
+                    // El /dev mínimo también se deja hacer stat (cap. 42).
+                    if let Some((abs, alen)) = resolve_path_at(from, fd_base(from, msg.corr), &path[..len]) {
+                        if matches!(&abs[..alen], b"dev/null" | b"dev/zero" | b"dev/tty") {
+                            reply.data[0] = 0;
+                            reply.data[1] = 0o020666;
+                            reply.data[2] = 0;
+                            reply.data[3] = 0;
+                            user::send(from, &reply);
+                            continue;
+                        }
+                        if matches!(&abs[..alen], b"proc" | b"dev") {
+                            reply.data[0] = 0;
+                            reply.data[1] = 0o040555; // directorios de atrezzo
+                            user::send(from, &reply);
+                            continue;
+                        }
+                        if matches!(&abs[..alen], b"proc/meminfo" | b"proc/version") {
+                            reply.data[0] = 256;
+                            reply.data[1] = 0o100444;
+                            user::send(from, &reply);
+                            continue;
+                        }
+                    }
                     match lookup_follow(from, &path[..len], msg.data[0] & 1 != 0, false, fd_base(from, msg.corr)) {
                         Ok((fs, r, _, _)) => {
                             reply.data[0] = r.data[1]; // tamaño
@@ -1291,6 +1494,8 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                             // que todo el arbol era UN archivo.
                             reply.data[2] = r.data[0];
                             reply.data[3] = fs as u64;
+                            reply.data[4] = r.data[3]; // mtime (cap. 42)
+                            reply.data[5] = r.data[4]; // atime
                         }
                         Err(e) => {
                             reply.data[0] = e as u64;
@@ -1305,12 +1510,34 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                         reply.data[0] = 0;
                         reply.data[1] = 0o020620; // chardev: la consola
                     }
+                    Res::DevNull | Res::DevZero => {
+                        reply.data[0] = 0;
+                        reply.data[1] = 0o020666; // chardev del /dev mínimo
+                    }
                     Res::Open(i) => match ofs()[i].node {
+                        Node::Proc(k) => {
+                            let mut txt = [0u8; 256];
+                            reply.data[0] = gen_proc(k, &mut txt) as u64;
+                            reply.data[1] = 0o100444;
+                        }
                         Node::Fs { size, is_dir, fs, id } => {
                             reply.data[0] = size;
                             reply.data[1] = if is_dir { 0o040755 } else { 0o100755 };
                             reply.data[2] = id;
                             reply.data[3] = fs as u64;
+                            // El mtime se pregunta al FS (cap. 42): un
+                            // viaje más por stat, y stat no es camino
+                            // caliente. FUTIME(MAX, MAX) = consulta.
+                            let mut tq = Message::new(tag::FUTIME);
+                            tq.data[0] = id;
+                            tq.data[1] = u64::MAX;
+                            tq.data[2] = u64::MAX;
+                            if let Some(t) = fs_call(fs, &tq) {
+                                if (t.data[0] as i64) >= 0 {
+                                    reply.data[4] = t.data[2]; // mtime
+                                    reply.data[5] = t.data[1]; // atime
+                                }
+                            }
                         }
                         Node::PipeR(_) | Node::PipeW(_) => {
                             reply.data[0] = 0;
@@ -1335,6 +1562,38 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 s.1 = msg.get_bytes(&mut s.0);
                 s.2 = msg.corr; // el dirfd de la primera ruta (cap. 40)
                 reply.data[0] = 0;
+            }
+
+            tag::UTIME => {
+                reply.tag = tag::UTIME_R;
+                let (first, flen, fcorr) = *stash(from);
+                reply.data[0] = (|| -> i64 {
+                    let base = fd_base(from, fcorr);
+                    // El /dev mínimo: tocar un chardev es cortesía (0);
+                    // colgar una ruta DEBAJO de uno es ENOTDIR (-20).
+                    if let Some((abs, alen)) = resolve_path_at(from, base, &first[..flen]) {
+                        match &abs[..alen] {
+                            b"dev/null" | b"dev/zero" | b"dev/tty" => return 0,
+                            a if a.len() > 9 && (a.starts_with(b"dev/null/")
+                                || a.starts_with(b"dev/zero/")
+                                || a.starts_with(b"dev/tty/")) => return -20,
+                            _ => {}
+                        }
+                    }
+                    match lookup_follow(from, &first[..flen], false, false, base) {
+                        Ok((fs, r, _, _)) => {
+                            let mut tm = Message::new(tag::FUTIME);
+                            tm.data[0] = r.data[0];
+                            tm.data[1] = msg.data[0]; // atime
+                            tm.data[2] = msg.data[1]; // mtime
+                            match fs_call(fs, &tm) {
+                                Some(t) => t.data[0] as i64,
+                                None => EIO,
+                            }
+                        }
+                        Err(e) => e,
+                    }
+                })() as u64;
             }
 
             tag::RENAME | tag::LINK => {
@@ -1426,6 +1685,11 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 reply.tag = tag::FD_CTL_R;
                 let op = msg.data[1];
                 reply.data[0] = (match resolve(from, msg.data[0]) {
+                    Res::DevNull | Res::DevZero => match op {
+                        0 => 2, // F_GETFL: O_RDWR
+                        3 => 1, // clase: archivo — isatty dirá que NO
+                        _ => 0,
+                    },
                     Res::Console => match op {
                         0 => 2,         // F_GETFL: la consola es O_RDWR
                         3 => 0,         // clase: consola (la única terminal)
@@ -1462,10 +1726,65 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                         }
                         3 => match ofs()[i].node {
                             Node::Fs { is_dir: true, .. } => 2,
-                            Node::Fs { .. } => 1,
+                            Node::Fs { .. } | Node::Proc(_) => 1,
                             Node::PipeR(_) | Node::PipeW(_) => 3,
                             Node::Free => EBADF,
                         },
+                        7 => {
+                            // futimens(fd) (cap. 42): data[2]=atime,
+                            // data[3]=mtime, sentinelas de FUTIME.
+                            if let Node::Fs { fs, id, .. } = ofs()[i].node {
+                                let mut tm = Message::new(tag::FUTIME);
+                                tm.data[0] = id;
+                                tm.data[1] = msg.data[2];
+                                tm.data[2] = msg.data[3];
+                                match fs_call(fs, &tm) {
+                                    Some(r) => r.data[0] as i64,
+                                    None => EIO,
+                                }
+                            } else {
+                                0 // consola, tuberías: el tiempo no les pasa
+                            }
+                        }
+                        // Locks consultivos (cap. 42): 5 = poner/quitar
+                        // (data[2]: 0 RD, 1 WR, 2 UNLCK), 6 = consultar.
+                        5 => {
+                            let of = &mut ofs()[i];
+                            match msg.data[2] {
+                                2 => {
+                                    if of.lock_owner == from {
+                                        of.lock = 0;
+                                        of.lock_owner = 0;
+                                    }
+                                    0
+                                }
+                                t => {
+                                    let quiere_wr = t == 1;
+                                    if of.lock != 0 && of.lock_owner != from
+                                        && (quiere_wr || of.lock == 2)
+                                    {
+                                        -11 // EAGAIN: lo tiene otro
+                                    } else {
+                                        of.lock = if quiere_wr { 2 } else { 1 };
+                                        of.lock_owner = from;
+                                        0
+                                    }
+                                }
+                            }
+                        }
+                        6 => {
+                            // F_GETLK: ¿chocaría? Respuesta: tipo<<32|pid,
+                            // o 0 si pasaría limpio.
+                            let of = &ofs()[i];
+                            let quiere_wr = msg.data[2] == 1;
+                            if of.lock != 0 && of.lock_owner != from
+                                && (quiere_wr || of.lock == 2)
+                            {
+                                ((of.lock as i64) << 32) | of.lock_owner as i64
+                            } else {
+                                0
+                            }
+                        }
                         4 => {
                             // fchdir (cap. 40): el cwd salta a la ruta
                             // que este fd guardó al abrirse.

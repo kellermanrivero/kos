@@ -75,6 +75,27 @@ pub struct Agent {
     /// Bit N = el handler de la señal N pidió SA_RESTART (cap. 25):
     /// la syscall interrumpida se reejecuta en vez de devolver EINTR.
     pub sig_restart: u64,
+    /// Máscara de señales BLOQUEADAS (cap. 42): una señal con su bit
+    /// encendido queda pendiente sin entregarse hasta que la desbloqueen.
+    /// Durante años sigprocmask devolvió 0 sin hacer nada; libc-test
+    /// convirtió esa mentira en factura. SIGKILL no se bloquea jamás.
+    pub sig_mask: u64,
+    /// La máscara que sigsuspend dejó en prenda (cap. 42): la entrega de
+    /// la señal la congela en el marco de pila y sigreturn la restaura —
+    /// el handler corre bajo la máscara temporal, como manda el estándar.
+    pub sig_saved_mask: Option<u64>,
+    /// ITIMER_REAL (cap. 42): plazo en ciclos CNTPCT para un SIGALRM
+    /// (0 = sin alarma) y periodo de repetición en ciclos (0 = una vez).
+    /// Es el motor de alarm(): el perro guardián de medio POSIX.
+    pub alarm_at: u64,
+    pub alarm_interval: u64,
+    /// sigaltstack (cap. 42): la pila de emergencia del proceso
+    /// (0 = sin configurar), el bitmask de handlers con SA_ONSTACK,
+    /// y si AHORA MISMO corremos sobre ella (SS_ONSTACK).
+    pub ss_sp: u64,
+    pub ss_size: u64,
+    pub ss_active: bool,
+    pub sig_onstack: u64,
     /// Grants vigentes (cap. 15): permisos de copia sobre mi memoria.
     pub grants: [Option<crate::grant::Grant>; MAX_GRANTS_PER],
     /// Despertador (cap. 27): ciclos CNTPCT a los que encender el bit 63
@@ -190,6 +211,14 @@ pub fn init_idle() {
         sig_pending: 0,
         sig_handlers: Box::new([0; 64]),
         sig_restart: 0,
+        sig_mask: 0,
+        sig_saved_mask: None,
+        alarm_at: 0,
+        alarm_interval: 0,
+        ss_sp: 0,
+        ss_size: 0,
+        ss_active: false,
+        sig_onstack: 0,
         grants: [None; MAX_GRANTS_PER],
         timer_deadline: 0,
         mm: crate::sync::SpinLock::new(()),
@@ -258,6 +287,14 @@ pub fn spawn_at(
         sig_pending: 0,
         sig_handlers: Box::new([0; 64]),
         sig_restart: 0,
+        sig_mask: 0,
+        sig_saved_mask: None,
+        alarm_at: 0,
+        alarm_interval: 0,
+        ss_sp: 0,
+        ss_size: 0,
+        ss_active: false,
+        sig_onstack: 0,
         grants: [None; MAX_GRANTS_PER],
         timer_deadline: 0,
         mm: crate::sync::SpinLock::new(()),
@@ -268,17 +305,21 @@ pub fn spawn_at(
 
 /// fork(): duplica al agente actual — dominio compartido copy-on-write,
 /// TrapFrame idéntico salvo x0 = 0 (así el hijo "retorna 0" del clone).
-pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
+/// `child_sp` != 0 (cap. 42): el hijo despega con esa pila — es el
+/// contrato de clone(2) que musl usa en posix_spawn: el padre dejó en
+/// esa pila la función y el argumento que el hijo debe recoger.
+pub fn fork_current(parent_frame: &TrapFrame, child_sp: u64) -> Option<AgentId> {
     let (child_asp, brk, mmap_next) = {
         let table = agents();
         let p = table[current_id()].as_mut().unwrap();
         (p.aspace.as_mut().expect("fork sin dominio").duplicate(), p.brk, p.mmap_next)
     };
 
-    let slot = free_slot().expect("tabla de agentes llena");
-
-    let kstack_pa =
-        FRAMES.lock().alloc_contiguous(KSTACK_PAGES).expect("sin memoria para kstack");
+    // Tabla llena o sin RAM para la pila de kernel: fork devuelve
+    // EAGAIN, como manda POSIX. kill08 de LTP forkea en manada y la
+    // tabla de 64 se llena DE VERDAD — eso no es un pánico (cap. 43).
+    let slot = free_slot()?;
+    let kstack_pa = FRAMES.lock().alloc_contiguous(KSTACK_PAGES)?;
     let kstack_top = pa_to_va(kstack_pa) + (KSTACK_PAGES as u64 * PAGE_SIZE);
     let frame_va = kstack_top - core::mem::size_of::<TrapFrame>() as u64;
     unsafe {
@@ -291,6 +332,9 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
             spsr: parent_frame.spsr,
         });
         (*frame).x[0] = 0; // el hijo ve 0
+        if child_sp != 0 {
+            (*frame).sp_el0 = child_sp; // clone con pila: posix_spawn
+        }
     }
 
     let mut ctx = Context::default();
@@ -328,6 +372,28 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
             let table = agents();
             table[current_id()].as_ref().unwrap().sig_restart
         },
+        // La máscara de bloqueo SÍ se hereda (POSIX manda, cap. 42).
+        sig_mask: {
+            let table = agents();
+            table[current_id()].as_ref().unwrap().sig_mask
+        },
+        sig_saved_mask: None,
+        alarm_at: 0, // las alarmas no se heredan (POSIX)
+        alarm_interval: 0,
+        // La pila alterna y sus SA_ONSTACK sí se heredan en fork (POSIX).
+        ss_sp: {
+            let table = agents();
+            table[current_id()].as_ref().unwrap().ss_sp
+        },
+        ss_size: {
+            let table = agents();
+            table[current_id()].as_ref().unwrap().ss_size
+        },
+        ss_active: false,
+        sig_onstack: {
+            let table = agents();
+            table[current_id()].as_ref().unwrap().sig_onstack
+        },
         // Los grants son transitorios (viven dentro de una syscall):
         // el hijo no hereda ninguno.
         grants: [None; MAX_GRANTS_PER],
@@ -335,7 +401,7 @@ pub fn fork_current(parent_frame: &TrapFrame) -> AgentId {
         mm: crate::sync::SpinLock::new(()),
         kstack_pa,
     }));
-    slot
+    Some(slot)
 }
 
 /// execve(): sustituye el dominio del agente actual por una imagen nueva.
@@ -355,10 +421,17 @@ pub fn exec_current(
         a.brk = brk;
         a.mmap_next = 0x10_0000_0000;
         // Las señales no sobreviven a la metamorfosis: handlers a la
-        // acción por defecto y nada pendiente (POSIX manda).
+        // acción por defecto y nada pendiente (POSIX manda). La MÁSCARA,
+        // en cambio, sí atraviesa el exec — también manda POSIX, y es lo
+        // que permite a un shell lanzar hijos con señales bloqueadas.
         a.sig_pending = 0;
         *a.sig_handlers = [0; 64];
         a.sig_restart = 0;
+        a.sig_saved_mask = None;
+        a.ss_sp = 0; // la pila alterna no sobrevive al exec (POSIX)
+        a.ss_size = 0;
+        a.ss_active = false;
+        a.sig_onstack = 0;
         a.grants = [None; MAX_GRANTS_PER];
         // TTBR0 apunta aún a las tablas viejas (¡ya liberadas!): cargar
         // las nuevas y purgar lo que el TLB recuerde de este ASID.
@@ -475,18 +548,66 @@ pub fn sys_timer_set(ms: u64) -> i64 {
 /// Revisa los despertadores: llamado desde el tick (bajo el BKL).
 pub fn check_timers() {
     let now = crate::cpu::read_sysreg!(cntpct_el0);
-    let table = agents();
-    for a in table.iter_mut().flatten() {
-        if a.timer_deadline != 0 && now >= a.timer_deadline && a.state != State::Dead {
-            a.timer_deadline = 0;
-            a.notif |= kos_abi::NOTIF_TIMER;
-            if let State::RecvBlocked(filter) = a.state {
-                if filter == kos_abi::ANY || filter == kos_abi::FROM_KERNEL as u64 {
-                    a.state = State::Ready;
+    // Los SIGALRM vencidos se anotan y se ejecutan DESPUÉS del bucle:
+    // post() vuelve a pedir la tabla de agentes, y dos préstamos a la
+    // vez es exactamente la clase de alias que no se perdona.
+    let mut alarmas = [0usize; 8];
+    let mut na = 0;
+    {
+        let table = agents();
+        for (i, slot) in table.iter_mut().enumerate() {
+            let Some(a) = slot.as_mut() else { continue };
+            if a.state == State::Dead {
+                continue;
+            }
+            if a.timer_deadline != 0 && now >= a.timer_deadline {
+                a.timer_deadline = 0;
+                a.notif |= kos_abi::NOTIF_TIMER;
+                if let State::RecvBlocked(filter) = a.state {
+                    if filter == kos_abi::ANY || filter == kos_abi::FROM_KERNEL as u64 {
+                        a.state = State::Ready;
+                    }
+                }
+            }
+            // ITIMER_REAL (cap. 42): vence → SIGALRM; con periodo, se rearma.
+            if a.alarm_at != 0 && now >= a.alarm_at {
+                a.alarm_at = if a.alarm_interval != 0 { now + a.alarm_interval } else { 0 };
+                if na < alarmas.len() {
+                    alarmas[na] = i;
+                    na += 1;
                 }
             }
         }
     }
+    for &s in &alarmas[..na] {
+        let _ = crate::signal::post(s, 14); // SIGALRM
+    }
+}
+
+/// setitimer(ITIMER_REAL): programa el SIGALRM. Devuelve lo que quedaba
+/// (valor, periodo) en ms, para el `old` del llamador y para alarm().
+pub fn itimer_set(value_ms: u64, interval_ms: u64) -> (u64, u64) {
+    let frq = crate::cpu::read_sysreg!(cntfrq_el0).max(1);
+    let now = crate::cpu::read_sysreg!(cntpct_el0);
+    let cur = current_id();
+    let table = agents();
+    let Some(a) = table[cur].as_mut() else { return (0, 0) };
+    let prev_ms = if a.alarm_at > now { (a.alarm_at - now) * 1000 / frq } else { 0 };
+    let prev_int = a.alarm_interval * 1000 / frq;
+    a.alarm_at = if value_ms == 0 { 0 } else { now + value_ms * frq / 1000 };
+    a.alarm_interval = interval_ms * frq / 1000;
+    (prev_ms, prev_int)
+}
+
+/// getitimer: consulta sin tocar nada. (valor, periodo) restantes en ms.
+pub fn itimer_get() -> (u64, u64) {
+    let frq = crate::cpu::read_sysreg!(cntfrq_el0).max(1);
+    let now = crate::cpu::read_sysreg!(cntpct_el0);
+    let cur = current_id();
+    let table = agents();
+    let Some(a) = table[cur].as_ref() else { return (0, 0) };
+    let prev_ms = if a.alarm_at > now { (a.alarm_at - now) * 1000 / frq } else { 0 };
+    (prev_ms, a.alarm_interval * 1000 / frq)
 }
 
 /// Hook del timer: pide replanificación (se materializa al volver a EL0).
@@ -575,6 +696,9 @@ pub fn kill_agent(slot: AgentId, code: u64) {
     }
     let mut m = Message::new(tag::PROC_EXIT);
     m.data[0] = code & 0xff;
+    // kill_agent solo ejecuta sentencias de señal (cap. 42): la causa
+    // viaja para que wait4 diga WIFSIGNALED y no un exit disfrazado.
+    m.data[1] = if code >= 128 { code - 128 } else { 0 };
     crate::ipc::ksend_from(slot, ids::PEA as usize, m);
     crate::ipc::ksend_from(slot, ids::VFS as usize, Message::new(tag::FD_EXIT));
 }
@@ -641,15 +765,15 @@ pub fn spawn_pingpong() -> (AgentId, AgentId) {
     const STACK_TOP: u64 = 0x8000_0000;
 
     let mut asp = AddrSpace::new();
-    asp.alloc_map(CODE_VA, pong_code.len() as u64, Perms::UserCode);
+    assert!(asp.alloc_map(CODE_VA, pong_code.len() as u64, Perms::UserCode), "sin marcos en el arranque");
     asp.write(CODE_VA, pong_code);
-    asp.alloc_map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Perms::UserData);
+    assert!(asp.alloc_map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Perms::UserData), "sin marcos en el arranque");
     let pong = spawn(asp, CODE_VA, STACK_TOP, 0, 0);
 
     let mut asp = AddrSpace::new();
-    asp.alloc_map(CODE_VA, ping_code.len() as u64, Perms::UserCode);
+    assert!(asp.alloc_map(CODE_VA, ping_code.len() as u64, Perms::UserCode), "sin marcos en el arranque");
     asp.write(CODE_VA, ping_code);
-    asp.alloc_map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Perms::UserData);
+    assert!(asp.alloc_map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Perms::UserData), "sin marcos en el arranque");
     let ping = spawn(asp, CODE_VA, STACK_TOP, pong as u64, 0);
 
     (ping, pong)
@@ -672,9 +796,9 @@ pub fn spawn_demo(letter: u8) -> AgentId {
     const STACK_TOP: u64 = 0x8000_0000;
 
     let mut asp = AddrSpace::new();
-    asp.alloc_map(CODE_VA, code.len() as u64, Perms::UserCode);
+    assert!(asp.alloc_map(CODE_VA, code.len() as u64, Perms::UserCode), "sin marcos en el arranque");
     asp.write(CODE_VA, code);
-    asp.alloc_map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Perms::UserData);
+    assert!(asp.alloc_map(STACK_TOP - PAGE_SIZE, PAGE_SIZE, Perms::UserData), "sin marcos en el arranque");
 
     // x0 = la letra que imprime; x8 = nº de "syscall" de depuración.
     spawn(asp, CODE_VA, STACK_TOP, letter as u64, 1000)

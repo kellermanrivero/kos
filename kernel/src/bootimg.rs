@@ -115,14 +115,14 @@ pub fn build_image(elf_bytes: &[u8]) -> Option<(AddrSpace, u64, u64)> {
         } else {
             Perms::UserRo
         };
-        asp.alloc_map(page, PAGE_SIZE, perms);
+        assert!(asp.alloc_map(page, PAGE_SIZE, perms), "sin marcos en el arranque");
     }
 
     for seg in elf.load_segments() {
         asp.write(seg.vaddr, elf.segment_data(&seg)?);
     }
 
-    asp.alloc_map(STACK_TOP - STACK_PAGES * PAGE_SIZE, STACK_PAGES * PAGE_SIZE, Perms::UserData);
+    assert!(asp.alloc_map(STACK_TOP - STACK_PAGES * PAGE_SIZE, STACK_PAGES * PAGE_SIZE, Perms::UserData), "sin marcos en el arranque");
 
     // La sigpage: el trampolín de retorno de señal, idéntico y compartido
     // para todo el mundo (cap. 14). AArch64 no tiene SA_RESTORER — Linux
@@ -268,12 +268,28 @@ pub fn spawn_posix(initrd: &[u8], path: &str, args: &[&str]) -> Option<task::Age
     let file = cpio::find(initrd, path)?;
     let (mut asp, entry, image_end) = build_image(file.data)?;
 
+    // AT_PHDR para el musl estático (cap. 42): sin esto, init y sh
+    // arrancan con el TLS a ceros y nadie se entera... hasta que un
+    // `__thread int x = 23` jura que vale 0.
+    let phdr = {
+        let elf = Elf::parse(file.data).ok()?;
+        let (phoff, phnum) = elf.phdr_info();
+        let mut va = 0u64;
+        for seg in elf.load_segments() {
+            if seg.offset <= phoff && phoff < seg.offset + seg.filesz {
+                va = seg.vaddr + (phoff - seg.offset);
+                break;
+            }
+        }
+        (va, phnum)
+    };
+
     // La pila inicial que musl espera, con bytes "aleatorios" del timer.
     let seed = crate::cpu::read_sysreg!(cntpct_el0);
     let mut random = [0u8; 16];
     random[..8].copy_from_slice(&seed.to_le_bytes());
     random[8..].copy_from_slice(&(seed ^ 0xa5a5_a5a5_5a5a_5a5a).to_le_bytes());
-    let (stack_img, sp) = ustack::build(args, &["TERM=vt100"], &random, STACK_TOP);
+    let (stack_img, sp) = ustack::build(args, &["TERM=vt100"], &random, STACK_TOP, phdr);
     asp.write(sp, &stack_img);
 
     let id = task::spawn(asp, entry, sp, 0, 0);

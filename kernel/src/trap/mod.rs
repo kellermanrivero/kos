@@ -114,8 +114,19 @@ fn fast_syscall(frame: &mut TrapFrame) -> bool {
         // "invalid operation" sin que el puente viera UNA SOLA llamada.
         // Dos despachadores, una verdad: un stub solo puede ser rápido
         // mientras TODOS los caminos digan la misma mentira.
-        135 | 215 | 226 => 0, // stubs que asienten (sigprocmask/munmap/mprotect)
+        //
+        // Segunda ejecución (cap. 42): sigprocmask (135) vivió aquí hasta
+        // que las máscaras se volvieron de verdad en el puente. Desalojado
+        // el mismo día — esta vez la doctrina ya estaba escrita.
+        215 | 226 => 0, // stubs que asienten (munmap/mprotect)
         n if n == kos_abi::sys::MEM_INFO => crate::FRAMES.lock().free_count() as i64,
+        n if n == kos_abi::sys::TIME_NOW => {
+            // Reloj de pared (cap. 42): lecturas puras, apto para el carril.
+            let cnt = read_sysreg!(cntpct_el0);
+            let frq = read_sysreg!(cntfrq_el0).max(1);
+            let epoch = crate::abi::RTC_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
+            (epoch + cnt / frq) as i64
+        }
         _ => return false,
     };
     frame.x[0] = r as u64;
@@ -181,7 +192,7 @@ fn el0_sync(frame: &mut TrapFrame) -> Option<u64> {
             crate::task::dump_current_walk(far);
             // Que la muerte violenta también se registre: el padre que
             // espera en wait4 debe despertar, y los pipes deben dar EOF.
-            crate::abi::notify_exit(128 + 11); // "murió por señal 11"
+            crate::abi::notify_exit_sig(128 + 11, 11); // "murió por señal 11"
             crate::task::exit_current();
         }
     }

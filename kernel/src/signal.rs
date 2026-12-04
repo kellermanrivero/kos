@@ -35,14 +35,22 @@ fn default_ignores(sig: u64) -> bool {
     matches!(sig, 17 | 18 | 23 | 28) // CHLD, CONT, URG, WINCH
 }
 
-/// El marco de señal en la pila del usuario: contexto completo.
-const BLOB: usize = core::mem::size_of::<TrapFrame>() + core::mem::size_of::<FpState>();
+/// El marco de señal en la pila del usuario: contexto completo, más la
+/// máscara de bloqueo vigente ANTES de la entrega (cap. 42) — 16 bytes
+/// al final (8 de máscara + 8 de relleno) que sigreturn restaura. Es el
+/// mismo truco que Linux: así sigsuspend puede dejar una máscara temporal
+/// sabiendo que el regreso del handler repondrá la original.
+const BLOB: usize =
+    core::mem::size_of::<TrapFrame>() + core::mem::size_of::<FpState>() + 16;
+const MASK_OFF: usize = core::mem::size_of::<TrapFrame>() + core::mem::size_of::<FpState>();
 
 /// ¿Tiene este agente alguna señal pendiente QUE VAYA A HACER ALGO?
 /// (handler registrado, o acción por defecto letal). Las ignoradas no
 /// justifican interrumpir un receive (cap. 20).
 pub fn pending_actionable(a: &crate::task::Agent) -> bool {
-    let mut p = a.sig_pending;
+    // Las señales bloqueadas por la máscara (cap. 42) no cuentan: están
+    // pendientes, pero nadie va a entregarlas hasta que las desbloqueen.
+    let mut p = a.sig_pending & !a.sig_mask;
     while p != 0 {
         let sig = p.trailing_zeros() as u64;
         p &= p - 1;
@@ -99,9 +107,16 @@ pub fn post(slot: usize, sig: u64) -> i64 {
             return EPERM; // los agentes del sistema son intocables
         }
         let handler = a.sig_handlers[sig as usize];
-        fatal = sig == SIGKILL || (handler == 0 && !default_ignores(sig));
+        // Una señal bloqueada no ejecuta sentencias: queda pendiente a la
+        // espera de que la desbloqueen (o de un sigtimedwait que la pesque).
+        // SIGKILL no entiende de máscaras.
+        let blocked = sig != SIGKILL && a.sig_mask & (1 << sig) != 0;
+        fatal = !blocked && (sig == SIGKILL || (handler == 0 && !default_ignores(sig)));
         running = a.state == State::Running;
         a.sig_pending |= 1 << sig;
+        if blocked {
+            return 0;
+        }
     }
     // Muerte inmediata, aunque duerma en un receive del kernel. PERO si
     // la víctima está CORRIENDO en otro core (SMP, cap. 19), liberar su
@@ -128,20 +143,48 @@ pub fn post(slot: usize, sig: u64) -> i64 {
 /// material para SA_RESTART (cap. 25).
 pub fn deliver_pending(frame: &mut TrapFrame, restart: Option<u64>) {
     let cur = task::current_id();
-    let (sig, handler, want_restart) = {
+    let (sig, handler, want_restart, saved_mask, alt_sp, prev_active) = {
         let table = agents();
         let Some(a) = table[cur].as_mut() else { return };
-        if a.sig_pending == 0 || a.aspace.is_none() {
+        // Solo se entrega lo que la máscara no retiene (cap. 42).
+        let deliverable = a.sig_pending & !a.sig_mask;
+        if deliverable == 0 || a.aspace.is_none() {
             return;
         }
-        let sig = a.sig_pending.trailing_zeros() as u64;
+        let sig = deliverable.trailing_zeros() as u64;
         a.sig_pending &= !(1 << sig);
-        (sig, a.sig_handlers[sig as usize], a.sig_restart & (1 << sig) != 0)
+        let handler = a.sig_handlers[sig as usize];
+        // Para el marco: la máscara a restaurar es la que sigsuspend dejó
+        // en prenda, o la vigente. Y durante el handler, la propia señal
+        // queda bloqueada (POSIX): sigreturn deshará ambas cosas. La
+        // prenda solo se consume si HAY handler — si lo que sale primero
+        // es una señal ignorada, la prenda sigue esperando su entrega.
+        let saved = if handler > 1 {
+            let s = a.sig_saved_mask.take().unwrap_or(a.sig_mask);
+            a.sig_mask |= 1 << sig;
+            s
+        } else {
+            0
+        };
+        // sigaltstack (cap. 42): si el handler pidió SA_ONSTACK y hay
+        // pila alterna y no estamos YA sobre ella, el marco va allí.
+        let prev_active = a.ss_active;
+        let alt = if handler > 1
+            && a.sig_onstack & (1 << sig) != 0
+            && a.ss_size != 0
+            && !a.ss_active
+        {
+            a.ss_active = true;
+            a.ss_sp + a.ss_size
+        } else {
+            0
+        };
+        (sig, handler, a.sig_restart & (1 << sig) != 0, saved, alt, prev_active)
     };
 
     if sig == SIGKILL || (handler == 0 && !default_ignores(sig)) {
         crate::println!("[kernel] agente {} terminado por la señal {}", cur, sig);
-        crate::abi::notify_exit(128 + sig);
+        crate::abi::notify_exit_sig(128 + sig, sig);
         task::exit_current();
     }
     if handler <= 1 {
@@ -178,8 +221,14 @@ pub fn deliver_pending(frame: &mut TrapFrame, restart: Option<u64>) {
             core::mem::size_of::<FpState>(),
         );
     }
+    blob[MASK_OFF..MASK_OFF + 8].copy_from_slice(&saved_mask.to_le_bytes());
+    // Los 8 bytes de relleno guardan si YA estábamos en la pila alterna:
+    // sigreturn restaura ese estado y el anidamiento no se rompe.
+    blob[MASK_OFF + 8..MASK_OFF + 16]
+        .copy_from_slice(&(prev_active as u64).to_le_bytes());
 
-    let sp = (frame.sp_el0 - BLOB as u64) & !15;
+    let base = if alt_sp != 0 { alt_sp } else { frame.sp_el0 };
+    let sp = (base - BLOB as u64) & !15;
     {
         let table = agents();
         let asp = table[cur].as_mut().unwrap().aspace.as_mut().unwrap();
@@ -221,9 +270,264 @@ pub fn sys_sigreturn(frame: &mut TrapFrame) -> i64 {
         );
         task::fp_install(&fp);
     }
+    // La máscara congelada en la entrega vuelve a su sitio (cap. 42):
+    // deshace el auto-bloqueo del handler y, si venimos de un sigsuspend,
+    // repone la máscara anterior a la espera.
+    let mask = u64::from_le_bytes(blob[MASK_OFF..MASK_OFF + 8].try_into().unwrap());
+    let prev_active =
+        u64::from_le_bytes(blob[MASK_OFF + 8..MASK_OFF + 16].try_into().unwrap()) != 0;
+    {
+        let cur = task::current_id();
+        let table = agents();
+        if let Some(a) = table[cur].as_mut() {
+            a.sig_mask = sanitize_mask(mask);
+            a.ss_active = prev_active;
+        }
+    }
     // El despacho escribirá nuestro retorno en x0: devolver el x0 recién
     // restaurado lo convierte en un no-op. El contexto queda intacto.
     frame.x[0] as i64
+}
+
+/// SIGKILL y SIGSTOP no se bloquean: el estándar lo manda y la casa
+/// necesita que la pena capital siga siendo capital.
+fn sanitize_mask(m: u64) -> u64 {
+    m & !((1 << SIGKILL) | (1 << 19))
+}
+
+/// La trampa del sigset_t (cap. 42): en el ABI de Linux la señal N ocupa
+/// el bit N−1 — los conjuntos son 1-indexados. Por dentro usamos el bit
+/// N (así trailing_zeros ES el número de señal). La conversión vive solo
+/// aquí, en la frontera. El primer tribunal entero suspendió por esto:
+/// musl encendía el bit 16 para SIGCHLD y el kernel miraba el 17.
+fn user_to_kmask(u: u64) -> u64 {
+    u << 1
+}
+fn kmask_to_user(k: u64) -> u64 {
+    k >> 1
+}
+
+/// rt_sigprocmask(how, set, oldset) — cap. 42: el fin de la mentira.
+/// Durante veinte capítulos esta syscall devolvió 0 sin máscaras; el
+/// runtest de libc-test (bloquear SIGCHLD + sigtimedwait) la convirtió
+/// en deuda exigible.
+pub fn sys_sigprocmask(how: u64, set_va: u64, old_va: u64) -> i64 {
+    let cur = task::current_id();
+    let old = {
+        let table = agents();
+        match table[cur].as_ref() {
+            Some(a) => a.sig_mask,
+            None => return ESRCH,
+        }
+    };
+    if old_va != 0 {
+        crate::abi::copy_to_user_pub(old_va, &kmask_to_user(old).to_le_bytes());
+    }
+    if set_va != 0 {
+        let mut b = [0u8; 8];
+        if !crate::abi::copy_from_user_pub(set_va, &mut b) {
+            return EFAULT;
+        }
+        let set = sanitize_mask(user_to_kmask(u64::from_le_bytes(b)));
+        let new = match how {
+            0 => old | set,   // SIG_BLOCK
+            1 => old & !set,  // SIG_UNBLOCK
+            2 => set,         // SIG_SETMASK
+            _ => return EINVAL,
+        };
+        let table = agents();
+        if let Some(a) = table[cur].as_mut() {
+            a.sig_mask = new;
+        }
+    }
+    0
+}
+
+/// rt_sigpending: qué espera detrás de la máscara.
+pub fn sys_sigpending(set_va: u64) -> i64 {
+    let cur = task::current_id();
+    let p = {
+        let table = agents();
+        match table[cur].as_ref() {
+            Some(a) => a.sig_pending,
+            None => return ESRCH,
+        }
+    };
+    if set_va != 0 {
+        crate::abi::copy_to_user_pub(set_va, &kmask_to_user(p).to_le_bytes());
+    }
+    0
+}
+
+/// rt_sigtimedwait(set, info, timeout): pescar una señal pendiente del
+/// conjunto, con plazo. El motor del runtest de libc-test: bloquea
+/// SIGCHLD y espera aquí a que el examinado termine — o a que venza el
+/// plazo y haya que matarlo.
+///
+/// La espera es un reloj de arena de bolsillo: timer de 20 ms + krecv,
+/// releyendo lo pendiente en cada vuelta. No es elegante; es correcto y
+/// nadie llama a sigtimedwait en un camino caliente.
+pub fn sys_sigtimedwait(set_va: u64, info_va: u64, ts_va: u64) -> i64 {
+    const EAGAIN: i64 = -11;
+    let mut b = [0u8; 8];
+    if !crate::abi::copy_from_user_pub(set_va, &mut b) {
+        return EFAULT;
+    }
+    let want = user_to_kmask(u64::from_le_bytes(b));
+    let mut remaining_ms: Option<u64> = None;
+    if ts_va != 0 {
+        let mut ts = [0u8; 16];
+        if !crate::abi::copy_from_user_pub(ts_va, &mut ts) {
+            return EFAULT;
+        }
+        let sec = u64::from_le_bytes(ts[0..8].try_into().unwrap());
+        let nsec = u64::from_le_bytes(ts[8..16].try_into().unwrap());
+        remaining_ms = Some(sec.saturating_mul(1000).saturating_add(nsec / 1_000_000));
+    }
+    let cur = task::current_id();
+    loop {
+        enum Paso {
+            Pescada(u64),
+            Interrumpida,
+            Esperar,
+        }
+        let paso = {
+            let table = agents();
+            let Some(a) = table[cur].as_mut() else { return ESRCH };
+            let hit = a.sig_pending & want;
+            if hit != 0 {
+                let sig = hit.trailing_zeros() as u64;
+                a.sig_pending &= !(1 << sig);
+                Paso::Pescada(sig)
+            } else if pending_actionable(a) {
+                Paso::Interrumpida // otra señal va a actuar: EINTR
+            } else {
+                Paso::Esperar
+            }
+        };
+        match paso {
+            Paso::Pescada(sig) => {
+                task::sys_timer_set(0);
+                if info_va != 0 {
+                    // siginfo_t mínimo: si_signo y silencio administrativo.
+                    let mut si = [0u8; 16];
+                    si[..4].copy_from_slice(&(sig as u32).to_le_bytes());
+                    crate::abi::copy_to_user_pub(info_va, &si);
+                }
+                return sig as i64;
+            }
+            Paso::Interrumpida => {
+                task::sys_timer_set(0);
+                return EINTR_U64 as i64;
+            }
+            Paso::Esperar => {}
+        }
+        match remaining_ms {
+            Some(0) => {
+                task::sys_timer_set(0);
+                return EAGAIN;
+            }
+            Some(ref mut ms) => {
+                let paso_ms = (*ms).min(20).max(1);
+                *ms -= paso_ms;
+                task::sys_timer_set(paso_ms);
+            }
+            None => {
+                task::sys_timer_set(20);
+            }
+        }
+        let _ = crate::ipc::krecv(kos_abi::ANY);
+    }
+}
+
+/// rt_sigsuspend(mask): cambiar la máscara y dormir hasta que una señal
+/// actúe. El contrato fino es el orden: el handler corre BAJO la máscara
+/// temporal, y es sigreturn quien repone la original — por eso la prenda
+/// (sig_saved_mask) viaja en el marco de pila y no se repone aquí.
+pub fn sys_sigsuspend(set_va: u64) -> i64 {
+    let mut b = [0u8; 8];
+    if !crate::abi::copy_from_user_pub(set_va, &mut b) {
+        return EFAULT;
+    }
+    let new = sanitize_mask(user_to_kmask(u64::from_le_bytes(b)));
+    let cur = task::current_id();
+    {
+        let table = agents();
+        let Some(a) = table[cur].as_mut() else { return ESRCH };
+        a.sig_saved_mask = Some(a.sig_mask);
+        a.sig_mask = new;
+    }
+    loop {
+        {
+            let table = agents();
+            let Some(a) = table[cur].as_ref() else { return ESRCH };
+            if pending_actionable(a) {
+                break;
+            }
+        }
+        task::sys_timer_set(20);
+        let _ = crate::ipc::krecv(kos_abi::ANY);
+    }
+    task::sys_timer_set(0);
+    // Siempre EINTR: la entrega ocurre al salir del trap, y sigreturn
+    // restaurará la máscara que dejamos en prenda.
+    EINTR_U64 as i64
+}
+
+/// sigaltstack(ss, old_ss) — cap. 42. stack_t: ss_sp(+0), ss_flags(+8,
+/// i32), ss_size(+16). MINSIGSTKSZ = 6144 (el de la musl aarch64 que
+/// embarcamos — más estricto que los 5120 de Linux, y mejor así).
+pub fn sys_sigaltstack(ss_va: u64, old_va: u64) -> i64 {
+    const SS_ONSTACK: u32 = 1;
+    const SS_DISABLE: u32 = 2;
+    const MINSIGSTKSZ: u64 = 6144;
+    let cur = task::current_id();
+    let (sp, size, active) = {
+        let table = agents();
+        match table[cur].as_ref() {
+            Some(a) => (a.ss_sp, a.ss_size, a.ss_active),
+            None => return ESRCH,
+        }
+    };
+    if old_va != 0 {
+        let mut st = [0u8; 24];
+        st[0..8].copy_from_slice(&sp.to_le_bytes());
+        let flags: u32 = if active {
+            SS_ONSTACK
+        } else if size == 0 {
+            SS_DISABLE
+        } else {
+            0
+        };
+        st[8..12].copy_from_slice(&flags.to_le_bytes());
+        st[16..24].copy_from_slice(&size.to_le_bytes());
+        crate::abi::copy_to_user_pub(old_va, &st);
+    }
+    if ss_va != 0 {
+        let mut st = [0u8; 24];
+        if !crate::abi::copy_from_user_pub(ss_va, &mut st) {
+            return EFAULT;
+        }
+        let nsp = u64::from_le_bytes(st[0..8].try_into().unwrap());
+        let nflags = u32::from_le_bytes(st[8..12].try_into().unwrap());
+        let nsize = u64::from_le_bytes(st[16..24].try_into().unwrap());
+        if nflags & !(SS_DISABLE) != 0 {
+            return EINVAL; // flags inventados: el estándar no perdona
+        }
+        let table = agents();
+        let Some(a) = table[cur].as_mut() else { return ESRCH };
+        if nflags & SS_DISABLE != 0 {
+            a.ss_sp = 0;
+            a.ss_size = 0;
+        } else {
+            if nsize < MINSIGSTKSZ {
+                return -12; // ENOMEM: una pila de juguete no salva a nadie
+            }
+            a.ss_sp = nsp;
+            a.ss_size = nsize;
+        }
+    }
+    0
 }
 
 /// rt_sigaction(sig, act, oldact): guardar/consultar el handler.
@@ -258,6 +562,12 @@ pub fn sys_sigaction(sig: u64, act_va: u64, old_va: u64) -> i64 {
             a.sig_restart |= 1 << sig;
         } else {
             a.sig_restart &= !(1 << sig);
+        }
+        // SA_ONSTACK (cap. 42): este handler quiere la pila alterna.
+        if flags & 0x0800_0000 != 0 {
+            a.sig_onstack |= 1 << sig;
+        } else {
+            a.sig_onstack &= !(1 << sig);
         }
     }
     0

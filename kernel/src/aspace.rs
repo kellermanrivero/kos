@@ -30,6 +30,7 @@ const PTE_PXN: u64 = 1 << 53; // el kernel jamás ejecuta páginas de agente
 const PTE_UXN: u64 = 1 << 54; // el agente no puede ejecutarla
 // Los bits 55-58 son "software": el hardware los ignora y son nuestros.
 const PTE_COW: u64 = 1 << 55; // página escribible disfrazada de RO por fork
+const PTE_SHARED: u64 = 1 << 56; // MAP_SHARED (cap. 43): fork NO la copia
 
 /// Máscara de la dirección física dentro de un descriptor.
 const PA_MASK: u64 = 0x0000_ffff_ffff_f000;
@@ -118,16 +119,38 @@ impl AddrSpace {
     }
 
     /// Asigna marcos nuevos (a cero) y los mapea en [va, va+len).
-    /// Devuelve nada: los datos se escriben después vía `write`.
-    pub fn alloc_map(&mut self, va: u64, len: u64, perms: Perms) {
+    /// Devuelve `false` si la memoria física se acabó — y ESO no es un
+    /// pánico: el test malloc-brk-fail de libc-test agota la RAM a
+    /// propósito y espera un ENOMEM civilizado (cap. 42). Un proceso
+    /// de usuario jamás debe poder tumbar el kernel pidiendo de más.
+    /// Lo ya asignado queda anotado en self.frames: se libera con el
+    /// dominio, como todo lo demás.
+    #[must_use]
+    pub fn alloc_map(&mut self, va: u64, len: u64, perms: Perms) -> bool {
         let start = va & !(PAGE_SIZE - 1);
         let end = (va + len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let mut v = start;
         while v < end {
-            let pa = FRAMES.lock().alloc().expect("sin marcos para el agente");
+            let Some(pa) = FRAMES.lock().alloc() else { return false };
             unsafe { core::ptr::write_bytes(pa_to_va(pa) as *mut u8, 0, PAGE_SIZE as usize) };
             self.frames.push(pa);
             self.map(v, pa, perms);
+            v += PAGE_SIZE;
+        }
+        true
+    }
+
+    /// Marca [va, va+len) como MAP_SHARED: fork no las copiará (cap. 43).
+    pub fn mark_shared(&mut self, va: u64, len: u64) {
+        let start = va & !(PAGE_SIZE - 1);
+        let end = (va + len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let mut v = start;
+        while v < end {
+            let entry_ptr = self.walk(v);
+            let entry = unsafe { entry_ptr.read() };
+            if entry & PTE_VALID != 0 {
+                unsafe { entry_ptr.write(entry | PTE_SHARED) };
+            }
             v += PAGE_SIZE;
         }
     }
@@ -233,6 +256,17 @@ impl AddrSpace {
             }
             let pa = entry & PA_MASK;
             let mut flags = entry & !PA_MASK;
+            if flags & PTE_SHARED != 0 {
+                // MAP_SHARED (cap. 43): el contrato es el contrario al
+                // del fork — padre e hijo ven EL MISMO marco, escribible.
+                // El arnés de LTP vive de esto: su página de resultados
+                // la escribe el hijo y la lee el padre.
+                SHARED.lock().share(pa);
+                child.frames.push(pa);
+                let slot = child.walk(va);
+                unsafe { slot.write(entry) };
+                return;
+            }
             if flags & PTE_AP_RO == 0 {
                 // Escribible → RO + COW, también en el padre.
                 flags |= PTE_AP_RO | PTE_COW;
@@ -269,7 +303,10 @@ impl AddrSpace {
         if shared.sole_owner(pa) {
             unsafe { entry_ptr.write(pa | flags) };
         } else {
-            let new_pa = FRAMES.lock().alloc().expect("sin memoria para COW");
+            // Sin marcos para la copia: el proceso muere (el fault se
+            // tratará como genuino), el kernel sigue en pie (cap. 43).
+            // Es nuestro OOM-killer: ajusticia exactamente al culpable.
+            let Some(new_pa) = FRAMES.lock().alloc() else { return false };
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     pa_to_va(pa) as *const u8,

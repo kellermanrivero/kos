@@ -58,8 +58,11 @@ pub fn sys_as_map(handle: u64, va: u64, len: u64, perms: u64) -> i64 {
     }
     match parked().get_mut(handle as usize).and_then(|s| s.as_mut()) {
         Some(asp) => {
-            asp.alloc_map(va, len, p);
-            0
+            if asp.alloc_map(va, len, p) {
+                0
+            } else {
+                -12 // ENOMEM: el exec de un binario imposible no es un pánico
+            }
         }
         None => EINVAL,
     }

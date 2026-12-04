@@ -15,6 +15,9 @@ use alloc::vec::Vec;
 
 // Claves del auxv que musl consulta.
 const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_UID: u64 = 11;
 const AT_EUID: u64 = 12;
@@ -29,7 +32,17 @@ const AT_RANDOM: u64 = 25;
 /// Devuelve `(bytes, sp)`: los bytes deben copiarse en `sp..sp+len`
 /// (donde `sp + len == top` redondeado), y `sp` es el puntero de pila
 /// inicial del programa.
-pub fn build(args: &[&str], envs: &[&str], random: &[u8; 16], top: u64) -> (Vec<u8>, u64) {
+/// `phdr` = (va de los program headers, cuántos). Con va=0 se omiten.
+/// Sin AT_PHDR, el musl estático no encuentra su PT_TLS y arranca con
+/// el TLS a ceros: cualquier `__thread int x = 23` lee 0. Silencioso
+/// durante cuarenta capítulos — hasta que libc-test preguntó (cap. 42).
+pub fn build(
+    args: &[&str],
+    envs: &[&str],
+    random: &[u8; 16],
+    top: u64,
+    phdr: (u64, u64),
+) -> (Vec<u8>, u64) {
     // --- Zona alta: AT_RANDOM + cadenas -----------------------------------
     let mut strings: Vec<u8> = Vec::new();
     strings.extend_from_slice(random);
@@ -51,7 +64,7 @@ pub fn build(args: &[&str], envs: &[&str], random: &[u8; 16], top: u64) -> (Vec<
     let ptr_of = |off: usize| strings_base + off as u64;
 
     // --- Zona baja: los vectores ------------------------------------------
-    let auxv: [(u64, u64); 8] = [
+    let mut auxv: Vec<(u64, u64)> = vec![
         (AT_PAGESZ, 4096),
         (AT_RANDOM, random_ptr),
         (AT_HWCAP, 0),
@@ -61,6 +74,11 @@ pub fn build(args: &[&str], envs: &[&str], random: &[u8; 16], top: u64) -> (Vec<
         (AT_EGID, 0),
         (AT_SECURE, 0),
     ];
+    if phdr.0 != 0 {
+        auxv.push((AT_PHDR, phdr.0));
+        auxv.push((AT_PHENT, 56)); // sizeof(Elf64_Phdr)
+        auxv.push((AT_PHNUM, phdr.1));
+    }
 
     let mut vecs: Vec<u64> = Vec::new();
     vecs.push(args.len() as u64); // argc
@@ -113,7 +131,7 @@ mod tests {
     #[test]
     fn layout_is_musl_correct() {
         let rand = [7u8; 16];
-        let (img, sp) = build(&["/bin/hello", "mundo"], &["TERM=dumb"], &rand, TOP);
+        let (img, sp) = build(&["/bin/hello", "mundo"], &["TERM=dumb"], &rand, TOP, (0, 0));
 
         assert_eq!(sp % 16, 0, "musl exige sp alineado a 16");
         assert_eq!(read_u64(&img, sp, sp), 2, "argc");
@@ -152,7 +170,7 @@ mod tests {
 
     #[test]
     fn empty_args_still_valid() {
-        let (img, sp) = build(&[], &[], &[0u8; 16], TOP);
+        let (img, sp) = build(&[], &[], &[0u8; 16], TOP, (0, 0));
         assert_eq!(read_u64(&img, sp, sp), 0);
         assert_eq!(read_u64(&img, sp, sp + 8), 0);
         assert_eq!(sp % 16, 0);

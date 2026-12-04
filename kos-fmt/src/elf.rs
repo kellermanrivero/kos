@@ -73,6 +73,12 @@ impl<'a> Elf<'a> {
     }
 
     /// Los segmentos PT_LOAD, en orden de aparición.
+    /// (e_phoff, e_phnum): para que el cargador publique AT_PHDR —
+    /// el musl estático localiza su PT_TLS con eso (cap. 42).
+    pub fn phdr_info(&self) -> (u64, u64) {
+        (self.phoff as u64, self.phnum as u64)
+    }
+
     pub fn load_segments(&self) -> impl Iterator<Item = Segment> + '_ {
         (0..self.phnum).filter_map(move |i| {
             let o = self.phoff + i * self.phentsize;

@@ -345,6 +345,17 @@ impl Fs {
     /// Truncado REAL: libera todos los bloques (directos, los que lista
     /// el indirecto, y el indirecto mismo), tamaño y i_blocks a cero.
     /// Así e2fsck no tiene nada que reprochar.
+    /// Estampa mtime/ctime = ahora (cap. 42). Mejor esfuerzo: si el
+    /// inodo no aparece, la escritura ya habrá contado el error.
+    fn touch_mtime(&self, ino: u64) {
+        if let Some(mut node) = self.inode(ino) {
+            let now = kos_abi::user::time_now() as u32;
+            node[16..20].copy_from_slice(&now.to_le_bytes()); // i_mtime
+            node[12..16].copy_from_slice(&now.to_le_bytes()); // i_ctime
+            let _ = self.inode_write(ino, &node);
+        }
+    }
+
     fn truncate(&self, ino: u64) -> bool {
         let Some(mut inode) = self.inode(ino) else { return false };
         // CICATRIZ (cap. 38): en un symlink rápido i_block no guarda
@@ -1098,8 +1109,45 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
                         reply.data[0] = ino;
                         reply.data[1] = size;
                         reply.data[2] = kind;
+                        // mtime y atime del inodo (cap. 42): stat los cuenta.
+                        if let Some(node) = fs.inode(ino) {
+                            reply.data[3] =
+                                u32::from_le_bytes(node[16..20].try_into().unwrap()) as u64;
+                            reply.data[4] =
+                                u32::from_le_bytes(node[8..12].try_into().unwrap()) as u64;
+                        }
                     }
                     Err(e) => reply.data[0] = e as u64,
+                }
+            }
+
+            tag::FUTIME => {
+                // Tiempos de archivo (cap. 42): MAX,MAX = consulta;
+                // MAX en uno = no tocar ese campo. ctime acompaña al
+                // mtime: e2fsck desconfía de inodos sin ctime sensato.
+                reply.tag = tag::FUTIME_R;
+                let (at, mt) = (msg.data[1], msg.data[2]);
+                match fs.inode(msg.data[0]) {
+                    Some(mut node) => {
+                        if at == u64::MAX && mt == u64::MAX {
+                            reply.data[1] =
+                                u32::from_le_bytes(node[8..12].try_into().unwrap()) as u64;
+                            reply.data[2] =
+                                u32::from_le_bytes(node[16..20].try_into().unwrap()) as u64;
+                            reply.data[0] = 0;
+                        } else {
+                            if at != u64::MAX {
+                                node[8..12].copy_from_slice(&(at as u32).to_le_bytes());
+                            }
+                            if mt != u64::MAX {
+                                node[16..20].copy_from_slice(&(mt as u32).to_le_bytes());
+                                node[12..16].copy_from_slice(&(mt as u32).to_le_bytes());
+                            }
+                            reply.data[0] =
+                                if fs.inode_write(msg.data[0], &node) { 0 } else { EIO as u64 };
+                        }
+                    }
+                    None => reply.data[0] = EIO as u64,
                 }
             }
             tag::FREAD => {
@@ -1122,12 +1170,14 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
                 let len = msg.get_bytes(&mut buf);
                 reply.tag = tag::FWRITE_R;
                 reply.data[0] = fs.write(ino, off, &buf[..len]) as u64;
+                fs.touch_mtime(ino); // el reloj de pared firma (cap. 42)
             }
             tag::FWRITE_BIG => {
                 let (ino, off, len) = (msg.data[0], msg.data[1], msg.data[2]);
                 let gid = msg.data[3] as u32;
                 reply.tag = tag::FWRITE_BIG_R;
                 reply.data[0] = fs.write_big(ino, off, len, from, gid) as u64;
+                fs.touch_mtime(ino);
             }
             tag::FTRUNC => {
                 reply.tag = tag::FTRUNC_R;
@@ -1147,6 +1197,7 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
                         None => EIO,
                     }
                 }) as u64;
+                fs.touch_mtime(msg.data[0]);
             }
             tag::FCREATE => {
                 let mut buf = [0u8; 32];
@@ -1157,6 +1208,7 @@ pub extern "C" fn umain(blk_slot: u64, _x1: u64) -> ! {
                         reply.data[0] = ino;
                         reply.data[1] = 0; // tamaño
                         reply.data[2] = 0; // no es directorio
+                        fs.touch_mtime(ino); // nace con la hora puesta
                     }
                     None => reply.data[0] = ENOSPC as u64,
                 }

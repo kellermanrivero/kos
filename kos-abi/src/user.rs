@@ -148,6 +148,18 @@ pub fn timer_set(ms: u64) -> i64 {
     syscall3(crate::sys::TIMER_SET, ms, 0, 0)
 }
 
+/// Segundos UNIX ahora mismo (cap. 42): el reloj de pared que los FS
+/// usan para estampar mtimes. PL031 del arranque + uptime del timer.
+pub fn time_now() -> u64 {
+    syscall3(crate::sys::TIME_NOW, 0, 0, 0) as u64
+}
+
+/// Marcos físicos libres (cap. 12). El /proc/meminfo del VFS (cap. 43)
+/// multiplica esto por 4096 y lo cuenta en kB, como manda la liturgia.
+pub fn mem_info() -> u64 {
+    syscall3(crate::sys::MEM_INFO, 0, 0, 0) as u64
+}
+
 pub fn debug_putc(c: u8) {
     syscall3(crate::sys::DEBUG_PUTC, c as u64, 0, 0);
 }

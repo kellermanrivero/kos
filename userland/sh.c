@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 #define MAXARGS 16
 #define MAXSTAGES 4
@@ -104,7 +105,7 @@ static void run(char **argv) {
             }
             /* TMPDIR en el disco ext2 (cap. 40): tac y sort guardan ahí
              * sus archivos temporales — el ramfs no deja escribir. */
-            char *envp[] = { "PATH=/bin", "TERM=vt100", "TMPDIR=/disk/tmp", 0 };
+            char *envp[] = { "PATH=/bin", "TERM=vt100", "TMPDIR=/tmp", 0 };
             execve(path[s], stage[s], envp);
             printf("sh: no pude ejecutar %s\n", path[s]);
             _exit(127);
@@ -131,9 +132,36 @@ static void run(char **argv) {
         printf("sh: salio con %d\n", bad);
 }
 
-int main(void) {
+int main(int main_argc, char **main_argv) {
     char line[256];
     char *argv[MAXARGS];
+
+    /* sh -c 'comando': el contrato que popen() y system() esperan de
+     * cualquier /bin/sh (cap. 42). Una linea, el mismo rito, y salir
+     * con el status pedido. El tribunal de libc-test exige ademas dos
+     * minimos de civilizacion: `exit N` que de verdad devuelva N, y
+     * `kill -9 $$` que de verdad se suicide ($$ = mi pid). */
+    if (main_argc >= 3 && !strcmp(main_argv[1], "-c")) {
+        char pidbuf[16];
+        strncpy(line, main_argv[2], sizeof line - 1);
+        line[sizeof line - 1] = 0;
+        int argc = tokenize(line, argv);
+        if (argc == 0) return 0;
+        for (int i = 0; i < argc; i++)
+            if (!strcmp(argv[i], "$$")) {
+                snprintf(pidbuf, sizeof pidbuf, "%d", getpid());
+                argv[i] = pidbuf;
+            }
+        if (!strcmp(argv[0], "exit"))
+            return argc > 1 ? atoi(argv[1]) : 0;
+        if (!strcmp(argv[0], "kill")) {
+            int sig = 15, i = 1;
+            if (argc > 2 && argv[1][0] == '-') { sig = atoi(argv[1] + 1); i = 2; }
+            return kill(atoi(argv[i]), sig) ? 1 : 0;
+        }
+        run(argv);
+        return 0;
+    }
 
     printf("\nK OS sh — escribe 'help' si andas perdido\n");
     for (;;) {

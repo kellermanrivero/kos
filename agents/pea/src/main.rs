@@ -95,8 +95,9 @@ fn slurp(path: &[u8]) -> i64 {
     total as i64
 }
 
-/// Construye la imagen en un dominio aparcado. → (handle, entry, fin).
-fn build_exec(path: &[u8]) -> Result<(u64, u64, u64), i64> {
+/// Construye la imagen en un dominio aparcado.
+/// → (handle, entry, fin, phdr_va, phnum).
+fn build_exec(path: &[u8]) -> Result<(u64, u64, u64, u64, u64), i64> {
     let size = slurp(path);
     if size <= 0 {
         return Err(if size < 0 { size } else { -2 });
@@ -175,7 +176,18 @@ fn build_exec(path: &[u8]) -> Result<(u64, u64, u64), i64> {
         user::as_free(h);
         return Err(-8);
     }
-    Ok((h, elf.entry, image_end))
+    // ¿Dónde quedaron los program headers en memoria? En el segmento
+    // que contiene e_phoff (el primero, en un estático normal). musl
+    // los pide via AT_PHDR para encontrar su PT_TLS (cap. 42).
+    let (phoff, phnum) = elf.phdr_info();
+    let mut phdr_va = 0u64;
+    for seg in elf.load_segments() {
+        if seg.offset <= phoff && phoff < seg.offset + seg.filesz {
+            phdr_va = seg.vaddr + (phoff - seg.offset);
+            break;
+        }
+    }
+    Ok((h, elf.entry, image_end, phdr_va, phnum))
 }
 
 /// parent[i] = padre del agente i (0 = sin registrar).
@@ -222,7 +234,10 @@ fn reap_for(p: u32) -> Option<(usize, u32)> {
 fn send_wait_reply(to: u32, pid: i64, code: u32) {
     let mut r = Message::new(tag::PROC_WAIT_R);
     r.data[0] = pid as u64;
-    r.data[1] = (code << 8) as u64; // wstatus: W_EXITCODE(code, 0)
+    // code empaqueta sig<<8|exit (cap. 42): con señal, el wstatus POSIX
+    // es la señal en los 7 bits bajos (WIFSIGNALED); sin ella, code<<8.
+    let (sig, exitc) = (code >> 8, code & 0xff);
+    r.data[1] = if sig != 0 { sig as u64 } else { (exitc << 8) as u64 };
     user::send(to, &r);
 }
 
@@ -266,12 +281,20 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             }
 
             tag::PROC_EXIT => {
-                let code = (msg.data[0] & 0xff) as u32;
+                // code | señal<<8: el empaquetado interno de la tumba.
+                let code = (msg.data[0] & 0xff) as u32 | ((msg.data[1] & 0xff) as u32) << 8;
                 let me = from as usize;
                 if me >= MAX {
                     continue;
                 }
                 let p = parent()[me];
+                // SIGCHLD al padre (cap. 42): dormía desde el cap. 14 —
+                // nadie lo enviaba porque nadie lo escuchaba. El runtest
+                // de libc-test lo escucha (sigtimedwait). Para quien no,
+                // es inofensivo: su acción por defecto es ignorar.
+                if p != 0 {
+                    user::sig_post(p, 17);
+                }
                 if p != 0 && waiting()[p as usize] {
                     // El padre ya esperaba: entrega inmediata.
                     waiting()[p as usize] = false;
@@ -354,10 +377,12 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 let mut r = Message::new(tag::EXEC_R);
                 r.corr = msg.corr;
                 match build_exec(&path[..len]) {
-                    Ok((h, entry, end)) => {
+                    Ok((h, entry, end, phdr_va, phnum)) => {
                         r.data[0] = h;
                         r.data[1] = entry;
                         r.data[2] = end;
+                        r.data[3] = phdr_va;
+                        r.data[4] = phnum;
                     }
                     Err(e) => r.data[0] = e as u64,
                 }
