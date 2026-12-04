@@ -492,6 +492,16 @@ pub mod tag {
     /// (corr = dirfd+1); data[0]=atime, data[1]=mtime, sentinelas de FUTIME.
     pub const UTIME: u32 = 0xd2;
     pub const UTIME_R: u32 = 0xd3;
+
+    /// Grupos de procesos (cap. 43), política del PEA.
+    /// PGID: data[0]=op (0 = setpgid: data[1]=pid data[2]=pgid;
+    ///                   1 = getpgid: data[1]=pid) → R data[0]=resultado.
+    pub const PGID: u32 = 0xd4;
+    pub const PGID_R: u32 = 0xd5;
+    /// kill a un grupo entero: data[0]=pgid (0 = el del remitente),
+    /// data[1]=señal. → R data[0] = nº de alcanzados, o -ESRCH.
+    pub const KILL_GROUP: u32 = 0xd6;
+    pub const KILL_GROUP_R: u32 = 0xd7;
 }
 
 impl Message {

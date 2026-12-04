@@ -198,8 +198,23 @@ static mut ZOMBIE: [Option<u32>; MAX] = [None; MAX];
 static mut WAITING: [bool; MAX] = [false; MAX];
 /// reap falló (el difunto aún agonizaba): reintentar luego.
 static mut NEED_REAP: [bool; MAX] = [false; MAX];
+/// pgid[i] = grupo de procesos del agente i (0 = su propio slot).
+/// Se hereda en fork; setpgid lo cambia; kill(-pgid) barre el grupo.
+/// Es el cimiento del job control (cap. 43) — y lo que a kill10 de
+/// LTP le faltaba para poder matar a sus hijos de una tacada.
+static mut PGID: [u32; MAX] = [0; MAX];
 /// El primer padre que vimos: ese es init, el adoptante universal.
 static mut INIT: u32 = 0;
+
+fn pgid() -> &'static mut [u32; MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(PGID) }
+}
+
+/// El grupo efectivo de `i`: lo apuntado, o él mismo si nadie lo tocó.
+fn pgid_of(i: usize) -> u32 {
+    let g = pgid()[i];
+    if g != 0 { g } else { i as u32 }
+}
 
 fn parent() -> &'static mut [u32; MAX] {
     unsafe { &mut *core::ptr::addr_of_mut!(PARENT) }
@@ -273,6 +288,8 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     parent()[child] = from;
                     // Un slot reciclado no hereda deudas de su vida anterior.
                     zombie()[child] = None;
+                    // El hijo nace en el grupo del padre (POSIX, cap. 43).
+                    pgid()[child] = pgid_of(from as usize);
                 }
                 if init_id() == 0 {
                     // El primer proceso que forkea es init: el adoptante.
@@ -387,6 +404,49 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     Err(e) => r.data[0] = e as u64,
                 }
                 user::send(from, &r);
+            }
+
+            tag::PGID => {
+                let mut r = Message::new(tag::PGID_R);
+                r.corr = msg.corr;
+                let who = |pid: u64| -> usize {
+                    if pid == 0 { from as usize } else { pid as usize }
+                };
+                r.data[0] = match msg.data[0] {
+                    0 => {
+                        // setpgid(pid, pgid): pgid 0 = el propio pid.
+                        let p = who(msg.data[1]) % MAX;
+                        let g = if msg.data[2] == 0 { p as u32 } else { msg.data[2] as u32 };
+                        pgid()[p] = g;
+                        0
+                    }
+                    _ => pgid_of(who(msg.data[1]) % MAX) as u64, // getpgid
+                };
+                user::send(from, &r);
+                continue;
+            }
+
+            tag::KILL_GROUP => {
+                // kill(-pgid) / kill(0): barrer el grupo entero (cap. 43).
+                // Sin esto, los hijos de kill10 quedaban huérfanos VIVOS
+                // para siempre — 64 slots comidos por inmortales.
+                let mut r = Message::new(tag::KILL_GROUP_R);
+                r.corr = msg.corr;
+                let g = if msg.data[0] == 0 { pgid_of(from as usize) } else { msg.data[0] as u32 };
+                let sig = msg.data[1] as u32;
+                let mut tocados: i64 = 0;
+                for i in 0..MAX {
+                    // Solo procesos vivos registrados en la genealogía
+                    // (o el propio cabeza de grupo).
+                    let es_del_grupo = pgid_of(i) == g
+                        && (parent()[i] != 0 || i == g as usize);
+                    if es_del_grupo && user::sig_post(i as u32, sig) == 0 {
+                        tocados += 1;
+                    }
+                }
+                r.data[0] = if tocados > 0 { tocados as u64 } else { (-3i64) as u64 };
+                user::send(from, &r);
+                continue;
             }
 
             tag::PROC_PPID => {

@@ -226,8 +226,22 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         81 | 82 | 83 => 0, // sync/fsync/fdatasync: la escritura ya es síncrona
         88 => sys_utimensat(a0, a1, a2), // utimensat: por fin de verdad (cap. 42)
         52 | 53 | 54 | 55 => 0, // fchmod/fchmodat/fchownat/fchown: decorativos
-        154 | 158 => 0,         // setpgid / getgroups
-        155 => task::current_id() as i64, // getpgid
+        158 => 0, // getgroups: sin grupos suplementarios
+        // setpgid / getpgid (cap. 43): política del PEA, como todo lo
+        // que sea parentesco. El cimiento del kill por grupos.
+        154 => {
+            let mut m = Message::new(tag::PGID);
+            m.data[0] = 0;
+            m.data[1] = a0;
+            m.data[2] = a1;
+            pea_rpc(m).data[0] as i64
+        }
+        155 => {
+            let mut m = Message::new(tag::PGID);
+            m.data[0] = 1;
+            m.data[1] = a0;
+            pea_rpc(m).data[0] as i64
+        }
         233 => 0, // madvise: gracias por el consejo
         227 => 0, // msync: la página compartida vive en RAM (cap. 43)
         216 => ENOSYS, // mremap: musl sabe vivir sin él (malloc+copy)
@@ -287,6 +301,15 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
                 copy_to_user(oldp, &b);
             }
             0
+        }
+        // kill: pid > 0 directo; pid 0 = mi grupo; pid < 0 = el grupo
+        // |pid| (cap. 43). El barrido grupal es política del PEA.
+        129 if (a0 as i64) <= 0 => {
+            let mut m = Message::new(tag::KILL_GROUP);
+            m.data[0] = (-(a0 as i64)) as u64;
+            m.data[1] = a1;
+            let r = pea_rpc(m).data[0] as i64;
+            if r > 0 { 0 } else { r }
         }
         129 | 130 => crate::signal::sys_kill(a0, a1), // kill / tkill
         131 => crate::signal::sys_kill(a1, a2),       // tgkill(tgid, tid, sig)
