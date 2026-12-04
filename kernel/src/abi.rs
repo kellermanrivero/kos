@@ -48,6 +48,7 @@ fn name(n: u64) -> &'static str {
     match n {
         35 => "unlinkat",
         48 => "faccessat",
+        439 => "faccessat2",
         56 => "openat",
         57 => "close",
         62 => "lseek",
@@ -155,6 +156,9 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         SYS_FSTAT => sys_fstat(a0, a1),
         SYS_NEWFSTATAT => sys_newfstatat(a0, a1, a2, frame.x[3]),
         SYS_FACCESSAT => sys_faccessat(a0, a1),
+        // faccessat2: igual que faccessat con flags que aquí no cambian nada
+        // (bash la usa en execvp para preguntar si un archivo es ejecutable).
+        439 => sys_faccessat(a0, a1),
         SYS_EXIT | SYS_EXIT_GROUP => {
             notify_exit(a0 & 0xff);
             task::exit_current();
@@ -213,6 +217,18 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         155 => task::current_id() as i64, // getpgid
         233 => 0, // madvise: gracias por el consejo
         216 => ENOSYS, // mremap: musl sabe vivir sin él (malloc+copy)
+
+        // --- lo que bash pregunta antes de dar el prompt ------------------
+        // get[e]uid / get[e]gid: en K OS no hay usuarios; todos somos root.
+        174 | 175 | 176 | 177 => 0,
+        // pselect6: readline espera el teclado con esto. Contestamos "hay
+        // 1 fd listo" sin tocar los sets: el read() siguiente bloquea en el
+        // tty cocinado, que es exactamente la semántica que ya teníamos.
+        // (Un `read -t` de bash no expirará nunca: confesado en el libro.)
+        72 => 1,
+        // getsockname / getpeername: bash pregunta si stdin es un socket
+        // de red — herencia de cuando los shells llegaban por rsh. No lo es.
+        204 | 205 => -88, // ENOTSOCK
 
         // --- lo que coreutils pregunta por cortesía (cap. 40) ------------
         167 => 0,      // prctl: PR_SET_DUMPABLE y compañía — asentimos
@@ -595,10 +611,29 @@ fn sys_ioctl(fd: u64, cmd: u64, argp: u64) -> i64 {
         _ => return -25,        // ENOTTY: archivos, directorios, tuberías
     }
     const TIOCGWINSZ: u64 = 0x5413;
+    const TCGETS: u64 = 0x5401;
     if cmd == TIOCGWINSZ && argp != 0 {
         // struct winsize {row, col, xpixel, ypixel}: la 80×24 de toda la vida.
         let ws: [u8; 8] = [24, 0, 80, 0, 0, 0, 0, 0];
         copy_to_user(argp, &ws);
+    }
+    if cmd == TCGETS && argp != 0 {
+        // tcgetattr: el termios de un tty cocinado, siempre el mismo.
+        // Antes devolvíamos 0 sin rellenar nada y readline leía la basura
+        // del stack del llamante — teatro no determinista. Ahora el teatro
+        // tiene guion: ICRNL, OPOST|ONLCR, CS8, ICANON|ECHO|ISIG. Los
+        // TCSETS* siguen contestando 0 sin cambiar nada: el agente tty
+        // no sabe (aún) salir del modo cocinado. Ejercicio del libro.
+        let mut tio = [0u8; 36]; // struct termios del kernel: 4 flags + línea + 19 cc
+        tio[0..4].copy_from_slice(&0x0100u32.to_le_bytes()); // c_iflag ICRNL
+        tio[4..8].copy_from_slice(&0x0005u32.to_le_bytes()); // c_oflag OPOST|ONLCR
+        tio[8..12].copy_from_slice(&0x00bfu32.to_le_bytes()); // c_cflag B38400|CS8|CREAD
+        tio[12..16].copy_from_slice(&0x003bu32.to_le_bytes()); // c_lflag ISIG|ICANON|ECHO|ECHOE|ECHOK
+        tio[17] = 3; // VINTR = Ctrl-C
+        tio[19] = 127; // VERASE
+        tio[21] = 4; // VEOF = Ctrl-D
+        tio[23] = 1; // VMIN
+        copy_to_user(argp, &tio);
     }
     0
 }

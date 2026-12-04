@@ -43,5 +43,6 @@
 - [La ventanilla POSIX completa: el caso ar](cap38-la-ventanilla-posix.md)
 - [tcc: un compilador de C dentro de K OS](cap39-tcc.md)
 - [coreutils: cien herramientas y tres jueces](cap40-coreutils.md)
+- [bash: el shell de los demás](cap41-bash.md)
 
 [Epílogo](epilogo.md)

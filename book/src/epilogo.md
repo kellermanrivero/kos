@@ -153,10 +153,22 @@ aprendió dirfd de verdad (el VFS recuerda la ruta de cada fd), rmdir
 existió por fin, y st_ino dejó de ser cero — porque `du` deduplica
 por ese par y veía el árbol entero como un solo archivo.
 
+Y el 41 contestó la pregunta de un lector — *¿por qué no bash?* — de
+la única manera que esta casa sabe: compilándolo. Bash 5.2 corre
+dentro de K OS, con sus bucles, sus tuberías hacia coreutils, su
+`${x^^}` y su fallback ENOEXEC regalándonos los scripts que el PEA no
+sabe ejecutar. La distancia resultó ser una syscall y cuatro
+cortesías: `pselect6` (la mentira confesada que readline necesitaba),
+los `get[e]uid` que confirman que aquí todos somos root, un
+`getpeername` que huele a `rsh`, y el termios que dejó de ser basura
+con suerte para ser teatro con guion — destapando, de paso, el eco
+doble que la suerte escondía. zsh queda de examen final: su editor
+vive en modo raw, y ese modo aún no existe.
+
 Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
 la curva de `syscalls` en silicio real (24), y la otra mitad del VM
 server — tablas de páginas y pagers en espacio de usuario, la tesis
-de MINIX con todas sus consecuencias. Cuarenta y un capítulos de
+de MINIX con todas sus consecuencias. Cuarenta y dos capítulos de
 herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.
