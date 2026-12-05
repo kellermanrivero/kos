@@ -46,5 +46,6 @@
 - [bash: el shell de los demás](cap41-bash.md)
 - [libc-test: el tribunal de musl](cap42-libc-test.md)
 - [LTP: el juez que trae su propia báscula](cap43-ltp.md)
+- [Hilos: dos corazones en una casa](cap44-hilos.md)
 
 [Epílogo](epilogo.md)

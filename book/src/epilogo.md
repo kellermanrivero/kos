@@ -165,10 +165,34 @@ con suerte para ser teatro con guion — destapando, de paso, el eco
 doble que la suerte escondía. zsh queda de examen final: su editor
 vive en modo raw, y ese modo aún no existe.
 
+Y entonces el lector pidió jueces de verdad: *¿cuántas llamadas POSIX
+están bien, cuántas no? ¿No hay una suite estándar?* Los capítulos 42
+y 43 sentaron dos tribunales dentro de K OS — **libc-test**, la suite
+de la propia musl, y **LTP**, la báscula del kernel de Linux — y
+pagaron lo que los jueces cobraron: máscaras de señales de verdad (el
+fin de la mentira más vieja del puente), sigtimedwait, sigaltstack,
+locks de fcntl, /dev y /proc mínimos, tiempos de archivo reales,
+MAP_SHARED, grupos de procesos, y el hallazgo que valía la suite
+entera: el TLS inicializado llevaba cuarenta capítulos a ceros porque
+el auxv no decía AT_PHDR. Y tres pánicos de OOM que cualquier proceso
+podía provocar son hoy errno civilizados: el kernel ya no se tumba por
+pedirle de más.
+
+Y el 44 disolvió, a petición expresa y tras el mejor debate del libro
+(¿corrutinas? ¿espacio de usuario? ¿por qué no?), el invariante
+fundacional: **hilos de verdad** — ~80 líneas de mecanismo (la vista
+prestada del dominio, el ASID del líder) y toda la política repartida
+entre el puente, el VFS y el PEA. Cuatro hilos en cuatro cores
+cuentan hasta 8000 bajo un mutex en 0.037 segundos, y el tribunal de
+musl subió a **113 de 141**. La cicatriz del capítulo: el candado de
+la lista de hilos que solo el kernel puede soltar — y que nuestro
+segundo despachador no soltaba. Tres veces ya: dos despachadores, una
+verdad.
+
 Queda en pie, deliberadamente, lo que exige lo que un emulador no da:
 la curva de `syscalls` en silicio real (24), y la otra mitad del VM
 server — tablas de páginas y pagers en espacio de usuario, la tesis
-de MINIX con todas sus consecuencias. Cuarenta y dos capítulos de
+de MINIX con todas sus consecuencias. Cuarenta y cinco capítulos de
 herramientas esperan a quien la intente.
 
 Gracias por llegar hasta aquí. Ahora rompe algo y arréglalo: es tuyo.

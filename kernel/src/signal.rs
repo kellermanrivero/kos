@@ -41,8 +41,13 @@ fn default_ignores(sig: u64) -> bool {
 /// mismo truco que Linux: así sigsuspend puede dejar una máscara temporal
 /// sabiendo que el regreso del handler repondrá la original.
 const BLOB: usize =
-    core::mem::size_of::<TrapFrame>() + core::mem::size_of::<FpState>() + 16;
+    core::mem::size_of::<TrapFrame>() + core::mem::size_of::<FpState>() + 16 + 128;
 const MASK_OFF: usize = core::mem::size_of::<TrapFrame>() + core::mem::size_of::<FpState>();
+/// Un siginfo_t austero al final del marco (cap. 44): si_signo y ceros.
+/// Sin él, un handler SA_SIGINFO leía x1 basura — kill10 de LTP moría
+/// derefereciando un siginfo fantasma y sus huérfanos se comían la
+/// tabla de agentes. Ceros honestos > basura con suerte.
+const SIGINFO_OFF: usize = MASK_OFF + 16;
 
 /// ¿Tiene este agente alguna señal pendiente QUE VAYA A HACER ALGO?
 /// (handler registrado, o acción por defecto letal). Las ignoradas no
@@ -226,6 +231,8 @@ pub fn deliver_pending(frame: &mut TrapFrame, restart: Option<u64>) {
     // sigreturn restaura ese estado y el anidamiento no se rompe.
     blob[MASK_OFF + 8..MASK_OFF + 16]
         .copy_from_slice(&(prev_active as u64).to_le_bytes());
+    // siginfo austero: si_signo en +0, el resto ceros (ya lo están).
+    blob[SIGINFO_OFF..SIGINFO_OFF + 4].copy_from_slice(&(sig as u32).to_le_bytes());
 
     let base = if alt_sp != 0 { alt_sp } else { frame.sp_el0 };
     let sp = (base - BLOB as u64) & !15;
@@ -237,6 +244,11 @@ pub fn deliver_pending(frame: &mut TrapFrame, restart: Option<u64>) {
     frame.sp_el0 = sp;
     frame.elr = handler;
     frame.x[0] = sig;
+    // SA_SIGINFO (cap. 44): x1 = siginfo (el austero del marco), x2 = 0
+    // (ucontext: quien lo quiera, que abra un issue). Los handlers de
+    // un solo argumento ignoran ambos; los de tres ya no leen basura.
+    frame.x[1] = sp + SIGINFO_OFF as u64;
+    frame.x[2] = 0;
     frame.x30 = crate::aspace::SIGPAGE_VA; // el retorno: nuestro mini-vdso
 }
 

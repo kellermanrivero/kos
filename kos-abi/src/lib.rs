@@ -86,6 +86,9 @@ pub mod sys {
     /// mem_info() → nº de marcos físicos libres. Instrumentación para la
     /// demo de copy-on-write (cap. 12): medir cuánto cuesta un fork.
     pub const MEM_INFO: u64 = 0x1030;
+
+    /// Volcado forense de la tabla de agentes a la consola del kernel.
+    pub const AGENT_DUMP: u64 = 0x1032;
     /// time_now() → segundos UNIX (PL031 del arranque + uptime). El reloj
     /// de pared de los agentes FS: ext2 estampa mtimes con esto (cap. 42).
     pub const TIME_NOW: u64 = 0x1031;
@@ -502,6 +505,12 @@ pub mod tag {
     /// data[1]=señal. → R data[0] = nº de alcanzados, o -ESRCH.
     pub const KILL_GROUP: u32 = 0xd6;
     pub const KILL_GROUP_R: u32 = 0xd7;
+
+    /// Hilos (cap. 44). Al VFS: data[0]=tid nuevo — sus fds son un ALIAS
+    /// de los del remitente (el grupo comparte tabla). Sin respuesta.
+    pub const FD_THREAD: u32 = 0xd8;
+    /// Al PEA: data[0]=tid, data[1]=líder. Contabilidad. Sin respuesta.
+    pub const THREAD_BORN: u32 = 0xda;
 }
 
 impl Message {

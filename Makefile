@@ -1,11 +1,18 @@
 # K OS — build driver
+#
+# El target vive FUERA del volumen exFAT (cap. 44): el exFAT nos ha
+# zeroed binarios recién compilados dos veces en una tarde — "ELF
+# inválido" en el boot y un kos.img irreconocible. Los artefactos van a
+# APFS (~/.kos/target); el código fuente se queda donde está.
+export CARGO_TARGET_DIR := $(HOME)/.kos/target
+T := $(CARGO_TARGET_DIR)
 TARGET   := aarch64-unknown-none-softfloat
 PROFILE  := release
-KERNEL   := target/$(TARGET)/$(PROFILE)/kernel
-IMAGE    := target/$(TARGET)/$(PROFILE)/kos.img
-INITRAMFS:= target/initramfs.cpio
-DISK     := target/disk.img
-DISK2    := target/disk2.img
+KERNEL   := $(T)/$(TARGET)/$(PROFILE)/kernel
+IMAGE    := $(T)/$(TARGET)/$(PROFILE)/kos.img
+INITRAMFS:= $(T)/initramfs.cpio
+DISK     := $(T)/disk.img
+DISK2    := $(T)/disk2.img
 MKE2FS   := $(shell command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)
 OBJCOPY  := aarch64-none-elf-objcopy
 AGENTS   := pea vfs tty ramfs blk ext2 silo net gdir rng input gpu ninep
@@ -28,13 +35,13 @@ userland:
 
 # El initramfs: agentes del sistema en boot/, programas POSIX en bin/.
 initramfs: agents userland
-	rm -rf target/initramfs
-	mkdir -p target/initramfs/boot target/initramfs/bin target/initramfs/etc
-	for a in $(AGENTS); do cp target/$(TARGET)/$(PROFILE)/$$a target/initramfs/boot/; done
-	cp userland/build/* target/initramfs/bin/
-	printf 'Bienvenido a K OS: un microkernel de agentes.\n' > target/initramfs/etc/motd
-	python3 -c "import sys; sys.stdout.write('K OS: control por mensajes, datos por grants.\n' * 4500)" > target/initramfs/etc/grande.txt
-	python3 scripts/mkinitramfs.py $(INITRAMFS) target/initramfs
+	rm -rf $(T)/initramfs
+	mkdir -p $(T)/initramfs/boot $(T)/initramfs/bin $(T)/initramfs/etc
+	for a in $(AGENTS); do cp $(T)/$(TARGET)/$(PROFILE)/$$a $(T)/initramfs/boot/; done
+	cp userland/build/* $(T)/initramfs/bin/
+	printf 'Bienvenido a K OS: un microkernel de agentes.\n' > $(T)/initramfs/etc/motd
+	python3 -c "import sys; sys.stdout.write('K OS: control por mensajes, datos por grants.\n' * 4500)" > $(T)/initramfs/etc/grande.txt
+	python3 scripts/mkinitramfs.py $(INITRAMFS) $(T)/initramfs
 
 # El disco: un ext2 de verdad, poblado sin montar nada (mke2fs -d).
 # Desde el cap. 21 el disco PERSISTE entre arranques (ya escribimos en
@@ -42,22 +49,22 @@ initramfs: agents userland
 disk: $(DISK) $(DISK2)
 
 $(DISK):
-	rm -rf target/diskroot
-	mkdir -p target/diskroot/docs
-	printf 'Hola desde un disco virtio-blk con ext2.\nCada byte de este archivo viajo: shell -> VFS -> ext2 -> blk -> virtqueue -> QEMU.\n' > target/diskroot/README
-	printf 'K OS: microkernel de agentes.\n' > target/diskroot/docs/nota.txt
-	python3 -c "import sys; sys.stdout.write('sectores que viajan por una cadena de grants\n' * 4500)" > target/diskroot/grande.txt
-	python3 -c "import sys; sys.stdout.write('la cache de bloques me recuerda\n' * 750)" > target/diskroot/mediano.txt
-	touch target/diskroot/silo.store target/diskroot/silo2.store
-	mkdir -p target/diskroot/tmp
-	$(MKE2FS) -q -F -b 1024 -t ext2 -d target/diskroot -I 128 $(DISK) 1m
+	rm -rf $(T)/diskroot
+	mkdir -p $(T)/diskroot/docs
+	printf 'Hola desde un disco virtio-blk con ext2.\nCada byte de este archivo viajo: shell -> VFS -> ext2 -> blk -> virtqueue -> QEMU.\n' > $(T)/diskroot/README
+	printf 'K OS: microkernel de agentes.\n' > $(T)/diskroot/docs/nota.txt
+	python3 -c "import sys; sys.stdout.write('sectores que viajan por una cadena de grants\n' * 4500)" > $(T)/diskroot/grande.txt
+	python3 -c "import sys; sys.stdout.write('la cache de bloques me recuerda\n' * 750)" > $(T)/diskroot/mediano.txt
+	touch $(T)/diskroot/silo.store $(T)/diskroot/silo2.store
+	mkdir -p $(T)/diskroot/tmp
+	$(MKE2FS) -q -F -b 1024 -t ext2 -d $(T)/diskroot -I 128 $(DISK) 1m
 
 $(DISK2):
-	rm -rf target/disk2root
-	mkdir -p target/disk2root/datos
-	printf 'Soy el SEGUNDO disco: mismo driver, mismo ext2, otros slots.\n' > target/disk2root/README2
-	printf 'la tabla de montajes me encontro\n' > target/disk2root/datos/nota.txt
-	$(MKE2FS) -q -F -b 1024 -t ext2 -d target/disk2root -I 128 $(DISK2) 1m
+	rm -rf $(T)/disk2root
+	mkdir -p $(T)/disk2root/datos
+	printf 'Soy el SEGUNDO disco: mismo driver, mismo ext2, otros slots.\n' > $(T)/disk2root/README2
+	printf 'la tabla de montajes me encontro\n' > $(T)/disk2root/datos/nota.txt
+	$(MKE2FS) -q -F -b 1024 -t ext2 -d $(T)/disk2root -I 128 $(DISK2) 1m
 
 redisk:
 	rm -f $(DISK) $(DISK2)
@@ -71,7 +78,7 @@ HOSTSHARE := $(HOME)/.kos/hostshare
 $(HOSTSHARE):
 	mkdir -p $(HOSTSHARE)
 	printf 'Hola desde tu Mac: este archivo NO vive en ninguna imagen de disco.\n' > $(HOSTSHARE)/desde-el-mac.txt
-	@if [ -d target/hostshare ]; then cp -R target/hostshare/ $(HOSTSHARE)/; fi
+	@if [ -d $(T)/hostshare ]; then cp -R $(T)/hostshare/ $(HOSTSHARE)/; fi
 
 run: build initramfs disk $(HOSTSHARE)
 	scripts/run-qemu.sh $(IMAGE) -initrd $(INITRAMFS) \
@@ -106,4 +113,4 @@ serve-book:
 clean:
 	cargo clean
 	$(MAKE) -C userland clean
-	rm -rf book/book target/initramfs $(INITRAMFS) target/diskroot $(DISK)
+	rm -rf book/book $(T)/initramfs $(INITRAMFS) $(T)/diskroot $(DISK)

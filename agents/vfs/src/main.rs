@@ -398,9 +398,20 @@ fn tty_aborted() -> &'static mut [bool; NPROC] {
     unsafe { &mut *core::ptr::addr_of_mut!(TTY_ABORTED) }
 }
 
+/// Hilos (cap. 44): THREAD_OF[i] = líder cuyo mundo de fds y cwd usa
+/// el agente i (0 = soy mi propio dueño). Un hilo no TIENE descriptores:
+/// los del grupo son uno solo, y viven a nombre del líder.
+static mut THREAD_OF: [u32; NPROC] = [0; NPROC];
+
+fn fd_owner(owner: u32) -> u32 {
+    let t = unsafe { (*core::ptr::addr_of!(THREAD_OF))[owner as usize % NPROC] };
+    if t != 0 { t } else { owner }
+}
+
 /// La tabla de fds de `owner`, creándola con la herencia implícita de
 /// siempre: 0, 1 y 2 son la consola.
 fn proc_fds(owner: u32) -> &'static mut [u8; NFD] {
+    let owner = fd_owner(owner); // los hilos comparten la del líder
     let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
     let p = &mut procs[owner as usize % NPROC];
     if !p.init {
@@ -481,6 +492,7 @@ fn close_fd(owner: u32, fd: u64) -> i64 {
 static mut CWDS: [([u8; 32], usize); NPROC] = [([0; 32], 0); NPROC];
 
 fn cwd(owner: u32) -> &'static mut ([u8; 32], usize) {
+    let owner = fd_owner(owner); // el cwd también es del grupo (cap. 44)
     unsafe { &mut (*core::ptr::addr_of_mut!(CWDS))[owner as usize % NPROC] }
 }
 
@@ -854,6 +866,14 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             }
 
             // ---- avisos del puente: herencia y defunción ----------------
+            tag::FD_THREAD => {
+                // Un hilo nuevo (cap. 44): sus fds SON los del líder.
+                // Nada de copiar ni refs++ — es la misma tabla.
+                let t = unsafe { &mut *core::ptr::addr_of_mut!(THREAD_OF) };
+                t[(msg.data[0] as usize) % NPROC] = fd_owner(from);
+                continue; // sin respuesta
+            }
+
             tag::FD_FORK => {
                 let child = (msg.data[0] as usize) % NPROC;
                 let parent_tab = *proc_fds(from);
@@ -869,6 +889,20 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
             }
 
             tag::FD_EXIT => {
+                {
+                    // ¿Era un hilo? Entonces NO se cierra nada: la tabla
+                    // es del grupo y el grupo sigue vivo (cap. 44). Solo
+                    // se suelta el alias y sus peticiones aparcadas.
+                    let t = unsafe { &mut *core::ptr::addr_of_mut!(THREAD_OF) };
+                    let idx = from as usize % NPROC;
+                    if t[idx] != 0 {
+                        t[idx] = 0;
+                        tty_wait()[idx] = false;
+                        tty_aborted()[idx] = false;
+                        purge_parked(from);
+                        continue;
+                    }
+                }
                 // Los locks de fcntl mueren con su dueño (POSIX manda).
                 for of in ofs().iter_mut() {
                     if of.lock_owner == from {

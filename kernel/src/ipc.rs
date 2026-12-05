@@ -119,18 +119,38 @@ fn ksend_inner(dst: AgentId, mut msg: Message, interruptible: bool) -> i64 {
 /// (los destinatarios son PEA y VFS, que drenan rápido).
 pub fn ksend_from(src: AgentId, dst: AgentId, mut msg: Message) -> i64 {
     msg.from = src as u32;
+    if try_enqueue(dst, msg) {
+        return 0;
+    }
+    // La oficina de cartas muertas (cap. 44): un aviso póstumo NO se
+    // pierde — se guarda y el tick lo reintenta. fork_procs de LTP mata
+    // 1000 procesos en tormenta; un solo FD_EXIT extraviado deja al VFS
+    // creyendo vivo a un muerto, y el siguiente inquilino de ese slot
+    // hereda sus fantasmas. La muerte no puede perderse en el correo.
+    let dl = dead_letters();
+    for carta in dl.iter_mut() {
+        if carta.is_none() {
+            *carta = Some((dst, msg));
+            return 0;
+        }
+    }
+    println!("[kernel] aviso póstumo de {} perdido (buzón de {} lleno Y correo desbordado)", src, dst);
+    -11 // -EAGAIN
+}
+
+/// Encola si cabe y el destino vive. msg.from ya viene firmado.
+fn try_enqueue(dst: AgentId, msg: Message) -> bool {
     let table = agents();
     let alive = matches!(
         table.get(dst).and_then(|a| a.as_ref()),
         Some(a) if a.state != State::Dead
     );
     if !alive {
-        return ESRCH;
+        return true; // destino muerto: la carta se quema, no se reintenta
     }
     let dst_agent = table[dst].as_mut().unwrap();
     if dst_agent.mbox.len() >= MBOX_CAP {
-        println!("[kernel] aviso póstumo de {} perdido (buzón de {} lleno)", src, dst);
-        return -11; // -EAGAIN
+        return false;
     }
     dst_agent.mbox.push_back(msg);
     if let State::RecvBlocked(filter) = dst_agent.state {
@@ -138,7 +158,25 @@ pub fn ksend_from(src: AgentId, dst: AgentId, mut msg: Message) -> i64 {
             dst_agent.state = State::Ready;
         }
     }
-    0
+    true
+}
+
+static mut DEAD_LETTERS: [Option<(AgentId, Message)>; 64] = [None; 64];
+
+fn dead_letters() -> &'static mut [Option<(AgentId, Message)>; 64] {
+    unsafe { &mut *core::ptr::addr_of_mut!(DEAD_LETTERS) }
+}
+
+/// El cartero del tick (cap. 44): reintenta las cartas muertas.
+pub fn postal_retry() {
+    let dl = dead_letters();
+    for carta in dl.iter_mut() {
+        if let Some((dst, msg)) = *carta {
+            if try_enqueue(dst, msg) {
+                *carta = None;
+            }
+        }
+    }
 }
 
 /// receive(filtro, &mut buf): notificaciones primero, luego mensajes.

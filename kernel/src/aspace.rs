@@ -72,6 +72,9 @@ pub struct AddrSpace {
     pub l0_pa: u64,
     /// Todos los marcos de este espacio (tablas + páginas), para liberarlos.
     frames: Vec<u64>,
+    /// Vista PRESTADA (cap. 44): un hilo comparte las tablas de su líder
+    /// sin poseerlas — su Drop no libera nada. El dueño es el líder.
+    borrowed: bool,
 }
 
 fn alloc_zeroed_table() -> u64 {
@@ -85,7 +88,7 @@ impl AddrSpace {
         let l0 = alloc_zeroed_table();
         let mut frames = Vec::new();
         frames.push(l0);
-        AddrSpace { l0_pa: l0, frames }
+        AddrSpace { l0_pa: l0, frames, borrowed: false }
     }
 
     /// Baja (creando si hace falta) hasta la tabla L3 que cubre `va`
@@ -376,8 +379,23 @@ fn tlb_flush_page(va: u64) {
     unsafe { core::arch::asm!("tlbi vaae1is, {0}", "dsb ish", "isb", in(reg) va >> 12) };
 }
 
+impl AddrSpace {
+    /// Vista prestada de este dominio (cap. 44): mismas tablas, cero
+    /// propiedad. El hilo la usa para read/write/walk; al morir, su
+    /// Drop es un no-op. SOLO válida mientras viva el dueño — el PEA
+    /// garantiza ese orden (exit_group mata a los hilos primero).
+    pub fn borrow_view(&self) -> AddrSpace {
+        AddrSpace { l0_pa: self.l0_pa, frames: Vec::new(), borrowed: true }
+    }
+}
+
 impl Drop for AddrSpace {
     fn drop(&mut self) {
+        // Una vista prestada (hilos, cap. 44) no libera NADA: las tablas
+        // y los marcos son del líder del grupo, y caerán con él.
+        if self.borrowed {
+            return;
+        }
         // Un marco compartido por fork solo se libera cuando lo suelta su
         // último dueño; los privados (tablas incluidas) se liberan siempre.
         let mut shared = SHARED.lock();

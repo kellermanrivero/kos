@@ -198,6 +198,26 @@ static mut ZOMBIE: [Option<u32>; MAX] = [None; MAX];
 static mut WAITING: [bool; MAX] = [false; MAX];
 /// reap falló (el difunto aún agonizaba): reintentar luego.
 static mut NEED_REAP: [bool; MAX] = [false; MAX];
+/// thread_of[i] = líder del agente i si i es un HILO (cap. 44); 0 = no.
+/// Los hilos no son hijos: no dejan zombie, no reciben SIGCHLD su
+/// líder, y su muerte solo recicla el slot.
+static mut THREAD_OF: [u32; MAX] = [0; MAX];
+/// waiter[p] = el agente CONCRETO que espera por los hijos de p (puede
+/// ser un hilo del proceso p; la respuesta va a él, no al líder).
+static mut WAITER: [u32; MAX] = [0; MAX];
+
+fn thread_of() -> &'static mut [u32; MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(THREAD_OF) }
+}
+fn waiter() -> &'static mut [u32; MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(WAITER) }
+}
+/// El proceso al que pertenece `i`: su líder, o él mismo.
+fn proc_of(i: u32) -> u32 {
+    let t = thread_of()[i as usize % MAX];
+    if t != 0 { t } else { i }
+}
+
 /// pgid[i] = grupo de procesos del agente i (0 = su propio slot).
 /// Se hereda en fork; setpgid lo cambia; kill(-pgid) barre el grupo.
 /// Es el cimiento del job control (cap. 43) — y lo que a kill10 de
@@ -282,10 +302,21 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
         let from = from as u32;
 
         match msg.tag {
+            tag::THREAD_BORN => {
+                let (tid, lead) = (msg.data[0] as usize, msg.data[1] as u32);
+                if tid < MAX {
+                    thread_of()[tid] = lead;
+                    zombie()[tid] = None;
+                    // El hilo comparte el pgid del grupo, claro.
+                    pgid()[tid] = pgid_of(lead as usize);
+                }
+                continue; // sin respuesta
+            }
+
             tag::PROC_BORN => {
                 let child = msg.data[0] as usize;
                 if child < MAX {
-                    parent()[child] = from;
+                    parent()[child] = proc_of(from);
                     // Un slot reciclado no hereda deudas de su vida anterior.
                     zombie()[child] = None;
                     // El hijo nace en el grupo del padre (POSIX, cap. 43).
@@ -304,6 +335,20 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 if me >= MAX {
                     continue;
                 }
+                // ¿Un HILO? Funeral íntimo (cap. 44): ni zombie, ni
+                // SIGCHLD, ni herencias — reciclar el slot y a otra cosa.
+                if thread_of()[me] != 0 {
+                    thread_of()[me] = 0;
+                    try_reap(me);
+                    continue;
+                }
+                // Un PROCESO que muere arrastra a sus hilos (exit_group,
+                // o una señal fatal al líder): sentencia inmediata.
+                for i in 0..MAX {
+                    if thread_of()[i] == from {
+                        let _ = user::sig_post(i as u32, 9);
+                    }
+                }
                 let p = parent()[me];
                 // SIGCHLD al padre (cap. 42): dormía desde el cap. 14 —
                 // nadie lo enviaba porque nadie lo escuchaba. El runtest
@@ -313,10 +358,14 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                     user::sig_post(p, 17);
                 }
                 if p != 0 && waiting()[p as usize] {
-                    // El padre ya esperaba: entrega inmediata.
+                    // El padre ya esperaba: entrega inmediata — al hilo
+                    // concreto que llamó a wait4 (cap. 44).
                     waiting()[p as usize] = false;
+                    let w = waiter()[p as usize];
+                    let destino = if w != 0 { w } else { p };
+                    waiter()[p as usize] = 0;
                     parent()[me] = 0;
-                    send_wait_reply(p, me as i64, code);
+                    send_wait_reply(destino, me as i64, code);
                     try_reap(me);
                 } else if p != 0 {
                     zombie()[me] = Some(code); // a la sala de espera
@@ -343,21 +392,25 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                 }
             }
 
-            tag::PROC_WAIT => match reap_for(from) {
-                Some((child, code)) => {
-                    send_wait_reply(from, child as i64, code);
-                    try_reap(child);
-                }
-                None => {
-                    // ¿Tiene hijos vivos siquiera?
-                    let has_kids = (0..MAX).any(|c| parent()[c] == from);
-                    if has_kids {
-                        waiting()[from as usize] = true; // a dormir
-                    } else {
-                        send_wait_reply(from, ECHILD, 0);
+            tag::PROC_WAIT => {
+                // Un hilo espera por los hijos DEL PROCESO (cap. 44).
+                let p = proc_of(from);
+                match reap_for(p) {
+                    Some((child, code)) => {
+                        send_wait_reply(from, child as i64, code);
+                        try_reap(child);
+                    }
+                    None => {
+                        let has_kids = (0..MAX).any(|c| parent()[c] == p);
+                        if has_kids {
+                            waiting()[p as usize] = true; // a dormir
+                            waiter()[p as usize] = from; // y responderle a ÉL
+                        } else {
+                            send_wait_reply(from, ECHILD, 0);
+                        }
                     }
                 }
-            },
+            }
 
             // El tty vio un Ctrl-C: repartir SIGINT al "primer plano".
             // Grupos de proceso de los pobres: son primer plano los hijos

@@ -129,6 +129,12 @@ pub fn linux_syscall(frame: &mut TrapFrame) -> i64 {
 
 fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     match n {
+        // CLONE_THREAD (0x10000): un hilo de verdad (cap. 44). El
+        // mecanismo es spawn_thread; la política (grupos, join, muerte)
+        // se reparte entre el puente, el PEA y el VFS.
+        SYS_CLONE if a0 & 0x10000 != 0 => {
+            sys_clone_thread(frame, a0, a1, a2, frame.x[3], frame.x[4])
+        }
         // vfork (CLONE_VM|CLONE_VFORK|SIGCHLD = 0x4111): POSIX permite
         // que vfork se comporte como fork, y musl teje vfork Y
         // posix_spawn (y con él popen y system) con exactamente estos
@@ -145,7 +151,8 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         SYS_CLONE => sys_fork(frame, a1),
         SYS_EXECVE => sys_execve(frame, a0, a1),
         SYS_WAIT4 => sys_wait4(a1),
-        SYS_GETPID => task::current_id() as i64,
+        // getpid: para un hilo, el pid ES el del líder (cap. 44).
+        SYS_GETPID => task::vm_leader(task::current_id()) as i64,
         SYS_GETPPID => {
             let msg = Message::new(tag::PROC_PPID);
             let r = pea_rpc(msg);
@@ -172,11 +179,17 @@ fn linux_syscall_inner(frame: &mut TrapFrame, n: u64, a0: u64, a1: u64, a2: u64)
         // faccessat2: igual que faccessat con flags que aquí no cambian nada
         // (bash la usa en execvp para preguntar si un archivo es ejecutable).
         439 => sys_faccessat(a0, a1),
-        SYS_EXIT | SYS_EXIT_GROUP => {
-            notify_exit(a0 & 0xff);
-            task::exit_current();
+        SYS_EXIT | SYS_EXIT_GROUP => exit_agent(a0 & 0xff),
+        SYS_SET_TID_ADDRESS => {
+            // musl registra aquí dónde escribir el 0 de su muerte
+            // (CLEARTID del hilo principal). Lo guardamos (cap. 44).
+            let cur = task::current_id();
+            let table = task::agents();
+            if let Some(a) = table[cur].as_mut() {
+                a.clear_ctid = a0;
+            }
+            cur as i64
         }
-        SYS_SET_TID_ADDRESS => task::current_id() as i64,
         168 => {
             // getcpu(cpu*, node*): ¿en qué core corro? (la demo del cap. 19)
             if a0 != 0 {
@@ -810,6 +823,36 @@ fn sys_ioctl(fd: u64, cmd: u64, argp: u64) -> i64 {
     }
     const TIOCGWINSZ: u64 = 0x5413;
     const TCGETS: u64 = 0x5401;
+    const TIOCGPGRP: u64 = 0x540f;
+    const TIOCSPGRP: u64 = 0x5410;
+    // El grupo de primer plano de la consola (cap. 44). 0 = nadie lo ha
+    // reclamado: entonces se contesta el pgid del que pregunta — "sí,
+    // tú eres el primer plano" — y bash sale de su bucle de SIGTTIN.
+    // La mentira del TIOCGPGRP-sin-rellenar era inofensiva mientras
+    // kill(-pgrp) fallaba; cuando los grupos se volvieron verdad, bash
+    // se auto-enviaba SIGTTIN para siempre. Dos verdades a medias
+    // tampoco hacen una entera.
+    static FG_PGRP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if cmd == TIOCGPGRP && argp != 0 {
+        let fg = FG_PGRP.load(core::sync::atomic::Ordering::Relaxed);
+        let pg = if fg != 0 {
+            fg
+        } else {
+            let mut m = Message::new(tag::PGID);
+            m.data[0] = 1;
+            m.data[1] = 0;
+            pea_rpc(m).data[0]
+        };
+        copy_to_user(argp, &(pg as u32).to_le_bytes());
+        return 0;
+    }
+    if cmd == TIOCSPGRP && argp != 0 {
+        let mut b = [0u8; 4];
+        if copy_from_user(argp, &mut b) {
+            FG_PGRP.store(u32::from_le_bytes(b) as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+        return 0;
+    }
     if cmd == TIOCGWINSZ && argp != 0 {
         // struct winsize {row, col, xpixel, ypixel}: la 80×24 de toda la vida.
         let ws: [u8; 8] = [24, 0, 80, 0, 0, 0, 0, 0];
@@ -1384,6 +1427,81 @@ fn pea_rpc(msg: Message) -> Message {
 }
 
 /// fork, disfrazado de clone(SIGCHLD, 0, ...) como hace musl.
+/// El funeral único (cap. 44): TODO exit pasa por aquí — el del puente
+/// y el del despachador nativo (svc 93 crudo, la cicatriz del cap. 37).
+/// Tres veces ya la misma doctrina: dos despachadores, una verdad. Un
+/// HILO muere solo: escribe el 0 del CLEARTID (musl repunta ese puntero
+/// al candado de su lista de hilos justo antes de morir — sin este 0,
+/// el candado queda echado para siempre y el proceso entero se cuelga),
+/// avisa al PEA para el reciclaje, y NO toca los fds: son del grupo.
+pub fn exit_agent(code: u64) -> ! {
+    if es_hilo() {
+        let cur = task::current_id();
+        let ctid = {
+            let table = task::agents();
+            table[cur].as_ref().map(|a| a.clear_ctid).unwrap_or(0)
+        };
+        if ctid != 0 {
+            copy_to_user(ctid, &0u32.to_le_bytes());
+        }
+        let mut m = Message::new(tag::PROC_EXIT);
+        m.data[0] = code;
+        m.data[2] = 1; // marca: soy un hilo
+        let _ = ipc::ksend_raw(agents::PEA as usize, m);
+        task::exit_current();
+    }
+    notify_exit(code);
+    task::exit_current();
+}
+
+/// ¿El agente actual es un hilo (cap. 44)?
+fn es_hilo() -> bool {
+    let cur = task::current_id();
+    let table = task::agents();
+    matches!(table[cur].as_ref(), Some(a) if a.tgid_leader != 0)
+}
+
+/// clone(CLONE_THREAD...): el nacimiento de un hilo (cap. 44).
+/// args aarch64: (flags, stack, ptid, tls, ctid).
+fn sys_clone_thread(
+    frame: &TrapFrame,
+    flags: u64,
+    stack: u64,
+    ptid: u64,
+    tls: u64,
+    ctid: u64,
+) -> i64 {
+    const PARENT_SETTID: u64 = 0x0010_0000;
+    const CHILD_SETTID: u64 = 0x0100_0000;
+    const CHILD_CLEARTID: u64 = 0x0020_0000;
+    let Some(tid) = task::spawn_thread(frame, stack, tls) else {
+        return -11; // EAGAIN
+    };
+    // Los tid que piden los flags: mismo dominio, así que copy_to_user
+    // del llamador escribe donde el hilo nuevo también lo verá.
+    if flags & PARENT_SETTID != 0 && ptid != 0 {
+        copy_to_user(ptid, &(tid as u32).to_le_bytes());
+    }
+    if flags & CHILD_SETTID != 0 && ctid != 0 {
+        copy_to_user(ctid, &(tid as u32).to_le_bytes());
+    }
+    if flags & CHILD_CLEARTID != 0 {
+        let table = task::agents();
+        if let Some(a) = table[tid].as_mut() {
+            a.clear_ctid = ctid;
+        }
+    }
+    // Avisos: el VFS aliasa los fds; el PEA lleva la contabilidad.
+    let mut v = Message::new(tag::FD_THREAD);
+    v.data[0] = tid as u64;
+    let _ = ipc::ksend_raw(agents::VFS as usize, v);
+    let mut p = Message::new(tag::THREAD_BORN);
+    p.data[0] = tid as u64;
+    p.data[1] = task::vm_leader(task::current_id()) as u64;
+    let _ = ipc::ksend_raw(agents::PEA as usize, p);
+    tid as i64
+}
+
 fn sys_fork(frame: &TrapFrame, child_stack: u64) -> i64 {
     let Some(child) = task::fork_current(frame, child_stack) else {
         return -11; // EAGAIN: tabla llena o sin memoria — POSIX manda
@@ -1536,7 +1654,9 @@ fn sys_mmap(addr: u64, len: u64, flags: u64, fd: i64) -> i64 {
         return -22; // EINVAL
     }
     let size = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    let cur = task::current_id();
+    // Hilos (cap. 44): el dominio, el brk y el cursor de mmap son del
+    // líder — dos hilos mapeando a la vez no deben pisarse la base.
+    let cur = task::vm_leader(task::current_id());
     let base = {
         let table = task::agents();
         let a = table[cur].as_mut().unwrap();
@@ -1570,7 +1690,7 @@ fn sys_brk(addr: u64) -> i64 {
     use crate::aspace::Perms;
     use kernel::mm::PAGE_SIZE;
 
-    let cur = task::current_id();
+    let cur = task::vm_leader(task::current_id()); // el heap es del líder
     let table = task::agents();
     let a = table[cur].as_mut().unwrap();
     let old = a.brk;

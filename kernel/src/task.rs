@@ -89,6 +89,14 @@ pub struct Agent {
     /// Es el motor de alarm(): el perro guardián de medio POSIX.
     pub alarm_at: u64,
     pub alarm_interval: u64,
+    /// Hilos (cap. 44): 0 = soy un proceso normal (o el líder); otro
+    /// valor = soy un HILO y ese es el slot de mi líder, dueño del
+    /// dominio que yo solo tengo prestado. El ASID, el brk, el mmap y
+    /// los fds son del líder; el buzón, la pila y el TLS son míos.
+    pub tgid_leader: u32,
+    /// CLONE_CHILD_CLEARTID: al morir este hilo, escribir un 0 aquí —
+    /// pthread_join espera (con el futex de sondeo) ese cero.
+    pub clear_ctid: u64,
     /// sigaltstack (cap. 42): la pila de emergencia del proceso
     /// (0 = sin configurar), el bitmask de handlers con SA_ONSTACK,
     /// y si AHORA MISMO corremos sobre ella (SS_ONSTACK).
@@ -181,6 +189,43 @@ pub fn current_id() -> AgentId {
     unsafe { (*core::ptr::addr_of!(CURRENT))[cpu::cpu_id()] }
 }
 
+/// Diagnóstico (caza de la cuña post-fork_procs): syscalls por agente
+/// desde el último volcado. Escritura racy al propio slot — es un
+/// contador forense, no contabilidad.
+static mut SYS_COUNT: [u64; MAX_AGENTS] = [0; MAX_AGENTS];
+
+pub fn count_syscall() {
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(SYS_COUNT);
+        c[current_id()] = c[current_id()].wrapping_add(1);
+    }
+}
+
+/// Imprime la tabla de agentes vivos: slot, estado, líder y cuántas
+/// syscalls hizo desde el último volcado (y pone el contador a cero).
+pub fn agent_dump() {
+    let counts = unsafe { &mut *core::ptr::addr_of_mut!(SYS_COUNT) };
+    let table = agents();
+    crate::println!("[kernel] === agentes vivos ===");
+    for (i, a) in table.iter().enumerate() {
+        let Some(a) = a.as_ref() else { continue };
+        let estado = match a.state {
+            State::Ready => "listo",
+            State::Running => "corre",
+            State::RecvBlocked(f) if f == kos_abi::ANY => "recv(*)",
+            State::RecvBlocked(_) => "recv(1)",
+            State::SendBlocked(_) => "send!",
+            State::Dead => "MUERTO",
+        };
+        crate::println!(
+            "[kernel]  {:2} {:8} lider={:2} buzon={:2} sys={}",
+            i, estado, a.tgid_leader, a.mbox.len(), counts[i]
+        );
+        counts[i] = 0;
+    }
+    crate::println!("[kernel] === fin ===");
+}
+
 fn set_current(id: AgentId) {
     unsafe { (*core::ptr::addr_of_mut!(CURRENT))[cpu::cpu_id()] = id };
 }
@@ -213,6 +258,8 @@ pub fn init_idle() {
         sig_restart: 0,
         sig_mask: 0,
         sig_saved_mask: None,
+        tgid_leader: 0,
+        clear_ctid: 0,
         alarm_at: 0,
         alarm_interval: 0,
         ss_sp: 0,
@@ -289,6 +336,8 @@ pub fn spawn_at(
         sig_restart: 0,
         sig_mask: 0,
         sig_saved_mask: None,
+        tgid_leader: 0,
+        clear_ctid: 0,
         alarm_at: 0,
         alarm_interval: 0,
         ss_sp: 0,
@@ -378,6 +427,8 @@ pub fn fork_current(parent_frame: &TrapFrame, child_sp: u64) -> Option<AgentId> 
             table[current_id()].as_ref().unwrap().sig_mask
         },
         sig_saved_mask: None,
+        tgid_leader: 0, // un fork crea un PROCESO, aunque forkee un hilo
+        clear_ctid: 0,
         alarm_at: 0, // las alarmas no se heredan (POSIX)
         alarm_interval: 0,
         // La pila alterna y sus SA_ONSTACK sí se heredan en fork (POSIX).
@@ -396,6 +447,99 @@ pub fn fork_current(parent_frame: &TrapFrame, child_sp: u64) -> Option<AgentId> 
         },
         // Los grants son transitorios (viven dentro de una syscall):
         // el hijo no hereda ninguno.
+        grants: [None; MAX_GRANTS_PER],
+        timer_deadline: 0,
+        mm: crate::sync::SpinLock::new(()),
+        kstack_pa,
+    }));
+    Some(slot)
+}
+
+/// El slot que posee la memoria del grupo: yo, o mi líder (cap. 44).
+pub fn vm_leader(slot: AgentId) -> AgentId {
+    let table = agents();
+    match table.get(slot).and_then(|a| a.as_ref()) {
+        Some(a) if a.tgid_leader != 0 => a.tgid_leader as usize,
+        _ => slot,
+    }
+}
+
+/// pthread_create, mitad mecanismo (cap. 44): un contexto nuevo sobre
+/// el dominio del líder. La vista del aspace es PRESTADA (su Drop no
+/// libera nada), el ASID es el del líder (así el TLB es coherente entre
+/// hilos sin flushes cruzados), y el TrapFrame nace como el del padre
+/// con x0=0, la pila que pide clone y el TLS de CLONE_SETTLS.
+pub fn spawn_thread(parent_frame: &TrapFrame, stack: u64, tls: u64) -> Option<AgentId> {
+    let cur = current_id();
+    let leader = vm_leader(cur);
+    let view = {
+        let table = agents();
+        table[leader].as_ref()?.aspace.as_ref()?.borrow_view()
+    };
+
+    let slot = free_slot()?;
+    let kstack_pa = FRAMES.lock().alloc_contiguous(KSTACK_PAGES)?;
+    let kstack_top = pa_to_va(kstack_pa) + (KSTACK_PAGES as u64 * PAGE_SIZE);
+    let frame_va = kstack_top - core::mem::size_of::<TrapFrame>() as u64;
+    unsafe {
+        let frame = frame_va as *mut TrapFrame;
+        frame.write(TrapFrame {
+            x: parent_frame.x,
+            x30: parent_frame.x30,
+            sp_el0: stack,
+            elr: parent_frame.elr,
+            spsr: parent_frame.spsr,
+        });
+        (*frame).x[0] = 0; // el hilo nuevo ve 0 del clone
+    }
+
+    let mut ctx = Context::default();
+    ctx.sp = frame_va;
+    ctx.lr = first_ret_to_user as usize as u64;
+
+    let fp = {
+        let table = agents();
+        let p = table[cur].as_ref().unwrap();
+        Box::new(FpState { q: p.fp.q, fpsr: p.fp.fpsr, fpcr: p.fp.fpcr })
+    };
+
+    agents()[slot] = Some(Box::new(Agent {
+        id: slot,
+        state: State::Ready,
+        ctx,
+        aspace: Some(view),
+        mbox: alloc::collections::VecDeque::new(),
+        notif: 0,
+        privileged: false,
+        brk: 0,      // el brk es del líder
+        mmap_next: 0, // y el mmap también
+        fp,
+        tpidr: tls, // CLONE_SETTLS: cada hilo su TLS
+        sig_pending: 0,
+        // Los handlers son DEL PROCESO en POSIX; aquí cada hilo lleva su
+        // copia hecha al nacer. Si un hilo cambia un handler después, los
+        // demás no lo ven — divergencia confesada del cap. 44.
+        sig_handlers: {
+            let table = agents();
+            Box::new(*table[cur].as_ref().unwrap().sig_handlers)
+        },
+        sig_restart: {
+            let table = agents();
+            table[cur].as_ref().unwrap().sig_restart
+        },
+        sig_mask: {
+            let table = agents();
+            table[cur].as_ref().unwrap().sig_mask
+        },
+        sig_saved_mask: None,
+        tgid_leader: leader as u32,
+        clear_ctid: 0, // lo fija el puente si CLONE_CHILD_CLEARTID
+        alarm_at: 0,
+        alarm_interval: 0,
+        ss_sp: 0,
+        ss_size: 0,
+        ss_active: false,
+        sig_onstack: 0,
         grants: [None; MAX_GRANTS_PER],
         timer_deadline: 0,
         mm: crate::sync::SpinLock::new(()),
@@ -507,7 +651,15 @@ pub fn schedule() {
             let next_agent = table[next].as_mut().unwrap();
             next_agent.state = State::Running;
             if let Some(asp) = next_agent.aspace.as_ref() {
-                let asid = (next as u64) & 0xff;
+                // Hilos (cap. 44): el ASID es el del LÍDER del grupo —
+                // mismas tablas, mismas entradas de TLB, coherencia
+                // gratis entre hermanos.
+                let asid_slot = if next_agent.tgid_leader != 0 {
+                    next_agent.tgid_leader as u64
+                } else {
+                    next as u64
+                };
+                let asid = asid_slot & 0xff;
                 let ttbr0 = asp.l0_pa | (asid << 48);
                 crate::cpu::write_sysreg!(ttbr0_el1, ttbr0);
                 cpu::isb();
@@ -614,6 +766,7 @@ pub fn itimer_get() -> (u64, u64) {
 pub fn on_tick() {
     NEED_RESCHED[cpu::cpu_id()].store(true, Ordering::Relaxed);
     check_timers();
+    crate::ipc::postal_retry(); // el cartero de las cartas muertas (cap. 44)
 }
 
 /// Si el tick lo pidió, replanifica. Se llama al final de una IRQ de EL0.
@@ -637,6 +790,24 @@ pub fn sys_reap(slot: u64) -> i64 {
     }
     match table[slot].as_ref().map(|a| a.state) {
         Some(State::Dead) => {
+            // Regla de la casa (cap. 44): a un LIDER no se le entierra
+            // con hilos vivos — sus tablas de paginas son el suelo que
+            // los hermanos pisan. Se les acuchilla y el PEA reintenta
+            // la tumba en su proxima vuelta (need_reap).
+            let huerfanos: alloc::vec::Vec<usize> = (0..MAX_AGENTS)
+                .filter(|&i| {
+                    table[i]
+                        .as_ref()
+                        .map(|a| a.tgid_leader as usize == slot && a.state != State::Dead)
+                        .unwrap_or(false)
+                })
+                .collect();
+            if !huerfanos.is_empty() {
+                for h in huerfanos {
+                    crate::signal::post(h, 9); // SIGKILL
+                }
+                return -11; // EAGAIN: la tumba espera a los hermanos
+            }
             let a = table[slot].take().unwrap();
             // La kstack por fin se recicla: el muerto ya no corre en ella.
             let mut fa = FRAMES.lock();
@@ -655,9 +826,11 @@ pub fn sys_reap(slot: u64) -> i64 {
 /// solo puede tocarlo desde fuera un gcopy — que toma este mismo
 /// lock de memoria.
 pub fn try_cow_fast(far: u64) -> bool {
-    let cur = current_id();
+    // Hilos (cap. 44): la copia COW debe anotarse en el inventario del
+    // LÍDER — la vista prestada del hilo no posee marcos y los fugaría.
+    let owner = vm_leader(current_id());
     let table = agents();
-    let Some(a) = table[cur].as_mut() else { return false };
+    let Some(a) = table[owner].as_mut() else { return false };
     let _mm = a.mm.lock();
     match a.aspace.as_mut() {
         Some(asp) => asp.break_cow(far),
@@ -669,7 +842,7 @@ pub fn try_cow_fast(far: u64) -> bool {
 /// Devuelve true si la página era COW y quedó lista para reintentar.
 pub fn try_cow(far: u64) -> bool {
     let table = agents();
-    if let Some(a) = table[current_id()].as_mut() {
+    if let Some(a) = table[vm_leader(current_id())].as_mut() {
         if let Some(asp) = a.aspace.as_mut() {
             return asp.break_cow(far);
         }

@@ -106,7 +106,13 @@ fn fast_path(frame: &mut TrapFrame) -> bool {
 /// Syscalls "puras": registros y estado por-CPU, nada compartido.
 fn fast_syscall(frame: &mut TrapFrame) -> bool {
     let r: i64 = match frame.x[8] {
-        172 | 178 | 96 => crate::task::current_id() as i64, // getpid/gettid/set_tid
+        // getpid: el pid de un hilo es el de su líder (cap. 44). Leer el
+        // propio slot es seguro sin candado: tgid_leader se fija antes
+        // del primer despegue y no cambia jamás.
+        172 => crate::task::vm_leader(crate::task::current_id()) as i64,
+        178 => crate::task::current_id() as i64, // gettid: yo mismo
+        // set_tid_address (96) MUTA estado (guarda el CLEARTID): se fue
+        // al carril lento el día que los hilos lo volvieron de verdad.
         // CICATRIZ (cap. 38): aquí vivieron fcntl (25) e ioctl (29) desde el
         // cap. 24, cuando eran stubs que asentían. Al volverse syscalls de
         // verdad en el puente, este carril siguió contestando 0 por ellas:
@@ -203,6 +209,8 @@ fn el0_sync(frame: &mut TrapFrame) -> Option<u64> {
 fn syscall(frame: &mut TrapFrame) {
     use kos_abi::sys;
 
+    crate::task::count_syscall();
+
     // x8 < 0x1000: convención de Linux → el puente POSIX.
     // (El putc de depuración 1000 es la excepción histórica de las demos.)
     if frame.x[8] < 0x1000 && frame.x[8] != sys::DEBUG_PUTC && frame.x[8] != sys::EXIT {
@@ -220,6 +228,10 @@ fn syscall(frame: &mut TrapFrame) {
         }
         sys::AGENT_REAP => {
             frame.x[0] = crate::task::sys_reap(frame.x[0]) as u64;
+        }
+        sys::AGENT_DUMP => {
+            crate::task::agent_dump();
+            frame.x[0] = 0;
         }
         // Dominios aparcados (cap. 32): el cargador del PEA.
         sys::AS_NEW => frame.x[0] = crate::parking::sys_as_new() as u64,
@@ -294,8 +306,10 @@ fn syscall(frame: &mut TrapFrame) {
         // a su padre esperando un zombie eterno. Mismo funeral que el
         // puente: avisar primero, morir después.
         sys::EXIT => {
-            crate::abi::notify_exit(frame.x[0] & 0xff);
-            crate::task::exit_current();
+            // Un solo funeral para ambos despachadores (cap. 44): si el
+            // que muere es un hilo, exit_agent escribe su CLEARTID — el
+            // candado de la lista de hilos de musl depende de ese 0.
+            crate::abi::exit_agent(frame.x[0] & 0xff);
         }
         n => {
             println!("[kernel] syscall desconocida {} del agente {}", n, crate::task::current_id());
