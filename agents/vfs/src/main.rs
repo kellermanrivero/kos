@@ -702,6 +702,12 @@ fn do_open(from: u32, msg: &Message) -> i64 {
     const O_CREAT: u64 = 0x40;
     const O_TRUNC: u64 = 0x200;
     let flags = msg.data[0];
+    if flags & 0x40_0000 != 0 {
+        // O_TMPFILE: archivos sin nombre, oficio que esta casa no tiene.
+        // Ignorarlo abría el DIRECTORIO como archivo escribible — y un
+        // write encima de los dirents arrasa la mesa (cap. 43).
+        return -95; // EOPNOTSUPP
+    }
 
     let mut path = [0u8; 32];
     let len = msg.get_bytes(&mut path);
@@ -760,6 +766,9 @@ fn do_open(from: u32, msg: &Message) -> i64 {
             }
         }
     };
+    if r.data[2] != 0 && flags & 3 != 0 {
+        return -21; // EISDIR: un directorio no se abre para escribir
+    }
     if flags & O_TRUNC != 0 && r.data[2] == 0 {
         // Existe y piden vaciarlo: truncado real en el FS.
         let mut tr = Message::new(tag::FTRUNC);
@@ -1025,7 +1034,9 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                                 }
                             }
                         }
-                        Node::Fs { fs, id, .. } => {
+                        Node::Fs { fs, id, is_dir, .. } if !is_dir
+                            && ofs()[i].flags & 0x20_0000 == 0 =>
+                        {
                             // Reexportar el grant del proceso al FS: el
                             // siguiente eslabón de la cadena.
                             let fid = user::grant_forward(from, gid, fs, 0, want);
@@ -1048,6 +1059,10 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                                 user::grant_revoke(fid as u32);
                                 res
                             }
+                        }
+                        Node::Fs { is_dir, .. } => {
+                            // EISDIR a un directorio; EBADF a un O_PATH.
+                            if is_dir { -21 } else { EBADF }
                         }
                     },
                 }) as u64;
@@ -1079,6 +1094,10 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                                     n as i64
                                 }
                             }
+                        }
+                        Node::Fs { is_dir: true, .. } => -21, // EISDIR
+                        Node::Fs { .. } if ofs()[i].flags & 0x20_0000 != 0 => {
+                            EBADF // O_PATH: mirar, no tocar
                         }
                         Node::Fs { fs, id, size, .. } => {
                             // Escritura grande a un archivo (cap. 21): el
@@ -1215,7 +1234,15 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                                 reply.tag = tag::WRITE_R;
                                 reply.data[0] = EAGAIN as u64;
                             }
-                        } else if let Node::Fs { fs, id, size, .. } = ofs()[i].node {
+                        } else if let Node::Fs { fs, id, size, is_dir } = ofs()[i].node {
+                            if is_dir || ofs()[i].flags & 0x20_0000 != 0 {
+                                // EISDIR a un directorio; EBADF a un O_PATH.
+                                reply.tag = tag::WRITE_R;
+                                reply.data[0] =
+                                    (if is_dir { -21i64 } else { EBADF }) as u64;
+                                user::send(from, &reply);
+                                continue;
+                            }
                             // Escribir un archivo (cap. 21): al FS, con el
                             // offset en corr (data[1] la ocupa el payload).
                             // O_APPEND (cap. 38): cada escritura va al final,
@@ -1308,8 +1335,16 @@ pub extern "C" fn umain(_x0: u64, _x1: u64) -> ! {
                             reply.tag = tag::READ_R;
                             reply.data[0] = EBADF as u64;
                         }
-                        Node::Fs { fs, id, .. } => {
+                        Node::Fs { fs, id, is_dir, .. } => {
                             reply.tag = tag::READ_R;
+                            if is_dir || ofs()[i].flags & 0x20_0000 != 0 {
+                                // EISDIR al leer un directorio como archivo;
+                                // EBADF a un O_PATH: mirar, no tocar (cap. 43).
+                                reply.data[0] =
+                                    (if is_dir { -21i64 } else { EBADF }) as u64;
+                                user::send(from, &reply);
+                                continue;
+                            }
                             let mut rd = Message::new(tag::FREAD);
                             rd.data[0] = id;
                             rd.data[1] = ofs()[i].pos;

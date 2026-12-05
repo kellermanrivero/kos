@@ -46,6 +46,8 @@ initramfs: agents userland
 # El disco: un ext2 de verdad, poblado sin montar nada (mke2fs -d).
 # Desde el cap. 21 el disco PERSISTE entre arranques (ya escribimos en
 # él): solo se regenera si no existe. `make redisk` lo rehace de cero.
+# 8m es el máximo de UN grupo de bloques (8192 bits en un bitmap de
+# 1 KiB): el reservador del agente ext2 solo conoce el grupo 0.
 disk: $(DISK) $(DISK2)
 
 $(DISK):
@@ -57,7 +59,7 @@ $(DISK):
 	python3 -c "import sys; sys.stdout.write('la cache de bloques me recuerda\n' * 750)" > $(T)/diskroot/mediano.txt
 	touch $(T)/diskroot/silo.store $(T)/diskroot/silo2.store
 	mkdir -p $(T)/diskroot/tmp
-	$(MKE2FS) -q -F -b 1024 -t ext2 -d $(T)/diskroot -I 128 $(DISK) 1m
+	$(MKE2FS) -q -F -b 1024 -t ext2 -d $(T)/diskroot -I 128 $(DISK) 8m
 
 $(DISK2):
 	rm -rf $(T)/disk2root

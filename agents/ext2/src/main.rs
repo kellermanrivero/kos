@@ -300,6 +300,11 @@ impl Fs {
     /// (solo directos al crecer). Devuelve bytes escritos o -errno.
     fn write(&self, ino: u64, off: u64, data: &[u8]) -> i64 {
         let Some(mut inode) = self.inode(ino) else { return EIO };
+        if u16le(&inode, 0) & 0xF000 == 0x4000 {
+            // Los dirents no son datos de nadie: escribir "en" un
+            // directorio arrasaría la mesa entera (cap. 43).
+            return -21; // EISDIR
+        }
         let mut done = 0usize;
         while done < data.len() {
             let pos = off + done as u64;
@@ -442,6 +447,9 @@ impl Fs {
                     }
                     let nl = line[off + 6] as usize;
                     let used = if e_ino == 0 { 0 } else { 8 + ((nl + 3) & !3) };
+                    if off + rec > BS as usize || used > rec {
+                        break; // entrada podrida: huir sin pánico
+                    }
                     if rec - used >= need {
                         let (new_off, new_rec) = if e_ino == 0 {
                             (off, rec)
@@ -527,6 +535,9 @@ impl Fs {
                         break;
                     }
                     let nl = line[off + 6] as usize;
+                    if off + rec > BS as usize || (e_ino != 0 && 8 + nl > rec) {
+                        break; // entrada podrida: huir sin pánico
+                    }
                     if e_ino != 0 && &line[off + 8..off + 8 + nl] == name.as_bytes() {
                         if line[off + 7] == 2 {
                             return -21; // EISDIR: rmdir es otro oficio
@@ -886,6 +897,9 @@ impl Fs {
                         break;
                     }
                     let nl = line[off + 6] as usize;
+                    if off + rec > BS as usize || (e_ino != 0 && 8 + nl > rec) {
+                        break; // entrada podrida: huir sin pánico
+                    }
                     if e_ino != 0 && &line[off + 8..off + 8 + nl] == name.as_bytes() {
                         got = Some((e_ino as u64, line[off + 7]));
                         match prev {
